@@ -54,7 +54,7 @@
 osThreadId_t defaultTaskHandle;
 const osThreadAttr_t defaultTask_attributes = {
   .name = "defaultTask",
-  .stack_size = 128 * 4,
+  .stack_size = 512 * 4,
   .priority = (osPriority_t) osPriorityNormal,
 };
 
@@ -117,9 +117,8 @@ void MX_FREERTOS_Init(void) {
 void StartDefaultTask(void *argument)
 {
   /* USER CODE BEGIN StartDefaultTask */
-  char uart_buf[100];
+  static char uart_buf[120]; // static przenosi bufor ze stosu do pamieci RAM
 
-  // Inicjalizacja czujnika TFmini-S na porcie USART1 (PA9/PA10)
   TFMini_Init(&huart1);
 
   int len = snprintf(uart_buf, sizeof(uart_buf), "\r\n--- Start TFmini-S (84 MHz, FreeRTOS) ---\r\n");
@@ -129,12 +128,12 @@ void StartDefaultTask(void *argument)
   for(;;)
   {
     len = snprintf(uart_buf, sizeof(uart_buf), 
-                   "Dystans: %4u cm | Sila: %5u | Ramki OK: %lu\r\n", 
-                   tfmini.distance_cm, tfmini.strength, tfmini.frames_ok);
+                   "Dystans: %4u cm | Sila: %5u | Ramki OK: %lu | Bajty RX: %lu\r\n", 
+                   tfmini.distance_cm, tfmini.strength, tfmini.frames_ok, tfmini.raw_bytes);
                    
     HAL_UART_Transmit(&huart2, (uint8_t*)uart_buf, len, 100);
 
-    HAL_GPIO_TogglePin(LD2_GPIO_Port, LD2_Pin);
+    HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_5); // Dioda LD2 na PA5
     osDelay(100);
   }
   /* USER CODE END StartDefaultTask */
