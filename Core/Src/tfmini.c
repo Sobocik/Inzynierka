@@ -1,4 +1,5 @@
 #include "tfmini.h"
+#include "c4001.h"
 
 volatile TFMini_Data_t tfmini = {0, 0, 0, 0};
 
@@ -63,6 +64,7 @@ void TFMini_UART_IrqHandler(UART_HandleTypeDef *huart)
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
     TFMini_UART_IrqHandler(huart);
+    C4001_UART_IrqHandler(huart);
 }
 
 // Automatyczne wznowienie odbioru w razie zaklocen lub bledu Overrun na kablu
@@ -73,4 +75,5 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
         tf_index = 0;
         HAL_UART_Receive_IT(tf_huart, &tf_rx_byte, 1);
     }
+    C4001_UART_ErrorHandler(huart);
 }

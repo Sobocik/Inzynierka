@@ -26,6 +26,7 @@
 #include "usart.h"
 #include "gpio.h"
 #include "tfmini.h"
+#include "c4001.h"
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 
@@ -117,23 +118,29 @@ void MX_FREERTOS_Init(void) {
 void StartDefaultTask(void *argument)
 {
   /* USER CODE BEGIN StartDefaultTask */
-  static char uart_buf[120]; // static przenosi bufor ze stosu do pamieci RAM
+  static char uart_buf[160];
 
-  TFMini_Init(&huart1);
 
-  int len = snprintf(uart_buf, sizeof(uart_buf), "\r\n--- Start TFmini-S (84 MHz, FreeRTOS) ---\r\n");
+ int len = snprintf(uart_buf, sizeof(uart_buf), "\r\n--- Start Fuzji: TFmini-S + Radar C4001 ---\r\n");
   HAL_UART_Transmit(&huart2, (uint8_t*)uart_buf, len, 100);
+
+  // Inicjalizacja obu czujnikow: LiDAR TFmini-S (USART1) oraz Radar C4001 (UART4)
+  TFMini_Init(&huart1);
+  C4001_Init(&huart4);
+
+ 
 
   /* Infinite loop */
   for(;;)
   {
     len = snprintf(uart_buf, sizeof(uart_buf), 
-                   "Dystans: %4u cm | Sila: %5u | Ramki OK: %lu | Bajty RX: %lu\r\n", 
-                   tfmini.distance_cm, tfmini.strength, tfmini.frames_ok, tfmini.raw_bytes);
+                   "[LiDAR] Dyst: %4u cm (OK:%lu) | [RADAR] Obiekt: %u, Dyst: %4u cm, Predk: %4d cm/s (OK:%lu, RX:%lu)\r\n", 
+                   tfmini.distance_cm, tfmini.frames_ok,
+                   c4001.target_detected, c4001.distance_cm, c4001.speed_cms, c4001.frames_ok, c4001.raw_bytes);
                    
     HAL_UART_Transmit(&huart2, (uint8_t*)uart_buf, len, 100);
 
-    HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_5); // Dioda LD2 na PA5
+    HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_5);
     osDelay(100);
   }
   /* USER CODE END StartDefaultTask */
