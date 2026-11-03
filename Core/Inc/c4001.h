@@ -1,20 +1,23 @@
 #ifndef INC_C4001_H_
 #define INC_C4001_H_
 
-#include "main.h"
+#include "sensor_protocol.h"
+#include "sensor_uart.h"
+
+#define C4001_STALE_MS 500U
 
 typedef struct {
-    uint8_t  target_detected; // 1 = wykryto obiekt, 0 = brak obiektu
-    uint16_t distance_cm;     // Odleglosc od obiektu w cm (np. 245 cm)
-    int16_t  speed_cms;       // Predkosc obiektu w cm/s (ujemna = zbliza sie, dodatnia = oddala)
-    uint32_t energy;          // Energia odbicia fali radarowej
-    uint32_t frames_ok;       // Licznik odebranych ramek tekstowych z radaru
-    uint32_t raw_bytes;       // Licznik wszystkich odebranych bajtow na PC11 (diagnostyka kabli)
+    C4001_Measurement_t measurement;
+    uint32_t received_ms;
+    uint32_t frames_ok;
+    uint32_t frames_bad;
+    bool has_sample;
+    SensorUartStats_t rx;
 } C4001_Data_t;
 
-extern volatile C4001_Data_t c4001;
-
-void C4001_Init(UART_HandleTypeDef *huart);
+bool C4001_Create(void);
+void C4001_Task(void *argument);
+bool C4001_GetData(C4001_Data_t *data);
 void C4001_UART_IrqHandler(UART_HandleTypeDef *huart);
 void C4001_UART_ErrorHandler(UART_HandleTypeDef *huart);
 

@@ -49,19 +49,31 @@
 
 /* Private variables ---------------------------------------------------------*/
 /* USER CODE BEGIN Variables */
-
+static osThreadId_t tfminiTaskHandle;
+static osThreadId_t c4001TaskHandle;
+static const osThreadAttr_t tfminiTask_attributes = {
+  .name = "TFminiTask",
+  .stack_size = 512 * 4,
+  .priority = osPriorityNormal,
+};
+static const osThreadAttr_t c4001Task_attributes = {
+  .name = "C4001Task",
+  .stack_size = 512 * 4,
+  .priority = osPriorityNormal,
+};
 /* USER CODE END Variables */
 /* Definitions for defaultTask */
 osThreadId_t defaultTaskHandle;
 const osThreadAttr_t defaultTask_attributes = {
   .name = "defaultTask",
   .stack_size = 512 * 4,
-  .priority = (osPriority_t) osPriorityNormal,
+  .priority = (osPriority_t) osPriorityBelowNormal,
 };
 
 /* Private function prototypes -----------------------------------------------*/
 /* USER CODE BEGIN FunctionPrototypes */
-
+static const char *MeasurementStatus(bool has_sample, bool valid, uint32_t age_ms,
+                                     uint32_t stale_ms);
 /* USER CODE END FunctionPrototypes */
 
 void StartDefaultTask(void *argument);
@@ -91,7 +103,10 @@ void MX_FREERTOS_Init(void) {
   /* USER CODE END RTOS_TIMERS */
 
   /* USER CODE BEGIN RTOS_QUEUES */
-  /* add queues, ... */
+  /* Static RX queues and one-sample mailboxes must exist before UART RX starts. */
+  if (!TFMini_Create() || !C4001_Create()) {
+    Error_Handler();
+  }
   /* USER CODE END RTOS_QUEUES */
 
   /* Create the thread(s) */
@@ -99,7 +114,12 @@ void MX_FREERTOS_Init(void) {
   defaultTaskHandle = osThreadNew(StartDefaultTask, NULL, &defaultTask_attributes);
 
   /* USER CODE BEGIN RTOS_THREADS */
-  /* add threads, ... */
+  tfminiTaskHandle = osThreadNew(TFMini_Task, &huart1, &tfminiTask_attributes);
+  c4001TaskHandle = osThreadNew(C4001_Task, &huart4, &c4001Task_attributes);
+  if (defaultTaskHandle == NULL || tfminiTaskHandle == NULL ||
+      c4001TaskHandle == NULL) {
+    Error_Handler();
+  }
   /* USER CODE END RTOS_THREADS */
 
   /* USER CODE BEGIN RTOS_EVENTS */
@@ -118,36 +138,84 @@ void MX_FREERTOS_Init(void) {
 void StartDefaultTask(void *argument)
 {
   /* USER CODE BEGIN StartDefaultTask */
-  static char uart_buf[160];
+  (void)argument;
+  static char uart_buf[512];
+  static const char banner[] =
+      "\r\n--- RTOS: TFminiTask + C4001Task + telemetria ---\r\n";
+  (void)HAL_UART_Transmit(&huart2, (const uint8_t *)banner, sizeof(banner) - 1U, 100);
+  TickType_t next_wake = xTaskGetTickCount();
 
+  for (;;) {
+    TFMini_Data_t lidar;
+    C4001_Data_t radar;
+    (void)TFMini_GetData(&lidar);
+    (void)C4001_GetData(&radar);
+    uint32_t now_ms = HAL_GetTick();
+    uint32_t lidar_age = lidar.has_sample ? now_ms - lidar.received_ms : 0U;
+    uint32_t radar_age = radar.has_sample ? now_ms - radar.received_ms : 0U;
+    const char *lidar_status = MeasurementStatus(lidar.has_sample,
+        lidar.measurement.valid, lidar_age, TFMINI_STALE_MS);
+    const char *radar_status = MeasurementStatus(radar.has_sample, true,
+        radar_age, C4001_STALE_MS);
+    if (radar.has_sample && radar_age <= C4001_STALE_MS) {
+      if (!radar.measurement.target_detected) {
+        radar_status = "BRAK_OBIEKTU";
+      } else if (!radar.measurement.distance_valid) {
+        radar_status = "TYLKO_OBECNOSC";
+      }
+    }
 
- int len = snprintf(uart_buf, sizeof(uart_buf), "\r\n--- Start Fuzji: TFmini-S + Radar C4001 ---\r\n");
-  HAL_UART_Transmit(&huart2, (uint8_t*)uart_buf, len, 100);
+    char radar_distance[12] = "---";
+    char radar_speed[12] = "---";
+    if (radar.has_sample && radar.measurement.distance_valid) {
+      (void)snprintf(radar_distance, sizeof(radar_distance), "%u",
+                     (unsigned)radar.measurement.distance_cm);
+    }
+    if (radar.has_sample && radar.measurement.speed_valid) {
+      (void)snprintf(radar_speed, sizeof(radar_speed), "%d",
+                     (int)radar.measurement.speed_cms);
+    }
 
-  // Inicjalizacja obu czujnikow: LiDAR TFmini-S (USART1) oraz Radar C4001 (UART4)
-  TFMini_Init(&huart1);
-  C4001_Init(&huart4);
+    int len = snprintf(uart_buf, sizeof(uart_buf),
+        "[LiDAR] Dyst:%u cm S:%u %s age:%lu ms "
+        "(OK:%lu BAD:%lu RX:%lu DROP:%lu ERR:%lu REARM:%lu) | "
+        "[RADAR] Obiekt:%u Dyst:%s cm Predk:%s cm/s %s age:%lu ms "
+        "(OK:%lu BAD:%lu RX:%lu DROP:%lu ERR:%lu REARM:%lu)\r\n",
+        (unsigned)lidar.measurement.distance_cm, (unsigned)lidar.measurement.strength,
+        lidar_status, (unsigned long)lidar_age,
+        (unsigned long)lidar.frames_ok, (unsigned long)lidar.frames_bad,
+        (unsigned long)lidar.rx.raw_bytes, (unsigned long)lidar.rx.dropped_bytes,
+        (unsigned long)lidar.rx.uart_errors, (unsigned long)lidar.rx.restart_errors,
+        (unsigned)radar.measurement.target_detected, radar_distance, radar_speed,
+        radar_status, (unsigned long)radar_age,
+        (unsigned long)radar.frames_ok, (unsigned long)radar.frames_bad,
+        (unsigned long)radar.rx.raw_bytes, (unsigned long)radar.rx.dropped_bytes,
+        (unsigned long)radar.rx.uart_errors, (unsigned long)radar.rx.restart_errors);
 
- 
-
-  /* Infinite loop */
-  for(;;)
-  {
-    len = snprintf(uart_buf, sizeof(uart_buf), 
-                   "[LiDAR] Dyst: %4u cm (OK:%lu) | [RADAR] Obiekt: %u, Dyst: %4u cm, Predk: %4d cm/s (OK:%lu, RX:%lu)\r\n", 
-                   tfmini.distance_cm, tfmini.frames_ok,
-                   c4001.target_detected, c4001.distance_cm, c4001.speed_cms, c4001.frames_ok, c4001.raw_bytes);
-                   
-    HAL_UART_Transmit(&huart2, (uint8_t*)uart_buf, len, 100);
-
+    if (len > 0) {
+      size_t tx_length = (size_t)len < sizeof(uart_buf) ?
+                         (size_t)len : sizeof(uart_buf) - 1U;
+      (void)HAL_UART_Transmit(&huart2, (const uint8_t *)uart_buf,
+                              (uint16_t)tx_length, 100);
+    }
     HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_5);
-    osDelay(100);
+    vTaskDelayUntil(&next_wake, pdMS_TO_TICKS(100));
   }
   /* USER CODE END StartDefaultTask */
 }
 
 /* Private application code --------------------------------------------------*/
 /* USER CODE BEGIN Application */
-
+static const char *MeasurementStatus(bool has_sample, bool valid, uint32_t age_ms,
+                                     uint32_t stale_ms)
+{
+  if (!has_sample) {
+    return "BRAK_DANYCH";
+  }
+  if (age_ms > stale_ms) {
+    return "NIEAKTUALNY";
+  }
+  return valid ? "OK" : "NIEWAZNY";
+}
 /* USER CODE END Application */
 

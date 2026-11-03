@@ -47,6 +47,9 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user sources here
     Core/Src/tfmini.c
     Core/Src/c4001.c
+    Core/Src/sensor_protocol.c
+    Core/Src/sensor_uart.c
+    Core/Src/sensor_callbacks.c
 )
 
 # Add include paths
