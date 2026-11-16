@@ -14,7 +14,10 @@ Zadania powstają w `MX_FREERTOS_Init()` w `Core/Src/freertos.c`.
 | --- | --- | --- | --- |
 | `TFminiTask` | Normal | 2048 B | Czeka na bajty USART1, składa i ocenia ramki LiDAR-u. |
 | `C4001Task` | Normal | 2048 B | Konfiguruje radar, czeka na bajty UART4 i parsuje linie. |
-| `defaultTask` / `StartDefaultTask` | BelowNormal | 2048 B | Telemetria i LED, harmonogram co 100 ms. |
+| `defaultTask` / `StartDefaultTask` | BelowNormal | 2048 B | Telemetria i LED, harmonogram co 1000 ms. |
+
+Okres wydruków ustawia `TELEMETRY_PERIOD_MS` w `Core/Src/freertos.c`.
+Przykładowo 1000 oznacza jeden wydruk na sekundę, a 500 dwa wydruki na sekundę.
 
 Zadania czujników blokują się na kolejce, więc nie odpytują portu w pustej pętli.
 Po 100 ms bez bajtów sprawdzają ponownie stan odbioru HAL. Timer sprzętowy
@@ -118,9 +121,9 @@ po uruchomieniu można je sprawdzić przez `osThreadGetStackSpace()` w debuggerz
 
 ## Kolejny etap
 
-Uruchomienie dwóch MG90S na TIM4 CH1/PB6 i CH2/PB7, kalibracja impulsów,
-ograniczenia położenia i prędkości ruchu. Następnie przypisanie orientacji
-głowicy do próbek oraz zadanie śledzenia. PWM pozostaje obecnie wyłączone.
+Obsługa PAN na TIM4 CH1/PB6 jest już dodana w etapie 2, opisanym w
+`docs/etap2_pan.md`. Pozostaje uruchomienie TILT na CH2/PB7, kalibracja impulsów,
+następnie przypisanie orientacji głowicy do próbek oraz zadanie śledzenia.
 
 Przy obracaniu czujników zmiana odległości może wynikać ze zmiany fragmentu
 obserwowanej sceny. Sama wspólna oś montażu nie dowodzi zgodności celów radaru

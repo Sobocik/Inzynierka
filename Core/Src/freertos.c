@@ -29,7 +29,8 @@
 #include "c4001.h"
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include "pan_servo.h"
+#include "tim.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -39,7 +40,7 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-
+#define TELEMETRY_PERIOD_MS 1000U
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -51,6 +52,7 @@
 /* USER CODE BEGIN Variables */
 static osThreadId_t tfminiTaskHandle;
 static osThreadId_t c4001TaskHandle;
+static osThreadId_t panServoTaskHandle;
 static const osThreadAttr_t tfminiTask_attributes = {
   .name = "TFminiTask",
   .stack_size = 512 * 4,
@@ -59,6 +61,11 @@ static const osThreadAttr_t tfminiTask_attributes = {
 static const osThreadAttr_t c4001Task_attributes = {
   .name = "C4001Task",
   .stack_size = 512 * 4,
+  .priority = osPriorityNormal,
+};
+static const osThreadAttr_t panServoTask_attributes = {
+  .name = "PanServoTask",
+  .stack_size = 256 * 4,
   .priority = osPriorityNormal,
 };
 /* USER CODE END Variables */
@@ -104,7 +111,7 @@ void MX_FREERTOS_Init(void) {
 
   /* USER CODE BEGIN RTOS_QUEUES */
   /* Static RX queues and one-sample mailboxes must exist before UART RX starts. */
-  if (!TFMini_Create() || !C4001_Create()) {
+  if (!TFMini_Create() || !C4001_Create() || !PanServo_Create()) {
     Error_Handler();
   }
   /* USER CODE END RTOS_QUEUES */
@@ -116,8 +123,9 @@ void MX_FREERTOS_Init(void) {
   /* USER CODE BEGIN RTOS_THREADS */
   tfminiTaskHandle = osThreadNew(TFMini_Task, &huart1, &tfminiTask_attributes);
   c4001TaskHandle = osThreadNew(C4001_Task, &huart4, &c4001Task_attributes);
+  panServoTaskHandle = osThreadNew(PanServo_Task, &htim4, &panServoTask_attributes);
   if (defaultTaskHandle == NULL || tfminiTaskHandle == NULL ||
-      c4001TaskHandle == NULL) {
+      c4001TaskHandle == NULL || panServoTaskHandle == NULL) {
     Error_Handler();
   }
   /* USER CODE END RTOS_THREADS */
@@ -141,7 +149,7 @@ void StartDefaultTask(void *argument)
   (void)argument;
   static char uart_buf[512];
   static const char banner[] =
-      "\r\n--- RTOS: TFminiTask + C4001Task + telemetria ---\r\n";
+      "\r\n--- RTOS: TFminiTask + C4001Task + PanServoTask + telemetria ---\r\n";
   (void)HAL_UART_Transmit(&huart2, (const uint8_t *)banner, sizeof(banner) - 1U, 100);
   TickType_t next_wake = xTaskGetTickCount();
 
@@ -150,6 +158,12 @@ void StartDefaultTask(void *argument)
     C4001_Data_t radar;
     (void)TFMini_GetData(&lidar);
     (void)C4001_GetData(&radar);
+    PanServo_State_t pan = {0};
+    (void)PanServo_GetState(&pan);
+    const char *pan_status = !pan.started ? "START" :
+        pan.mode == PAN_SERVO_MODE_MANUAL ? (pan.moving ? "RECZNY_RUCH" : "RECZNY_HOLD") :
+        !pan.input_valid ? "BRAK_TFMINI" :
+        pan.moving ? "TFMINI_RUCH" : "TFMINI_HOLD";
     uint32_t now_ms = HAL_GetTick();
     uint32_t lidar_age = lidar.has_sample ? now_ms - lidar.received_ms : 0U;
     uint32_t radar_age = radar.has_sample ? now_ms - radar.received_ms : 0U;
@@ -180,7 +194,8 @@ void StartDefaultTask(void *argument)
         "[LiDAR] Dyst:%u cm S:%u %s age:%lu ms "
         "(OK:%lu BAD:%lu RX:%lu DROP:%lu ERR:%lu REARM:%lu) | "
         "[RADAR] Obiekt:%u Dyst:%s cm Predk:%s cm/s %s age:%lu ms "
-        "(OK:%lu BAD:%lu RX:%lu DROP:%lu ERR:%lu REARM:%lu)\r\n",
+        "(OK:%lu BAD:%lu RX:%lu DROP:%lu ERR:%lu REARM:%lu) | "
+        "[PAN] PWM:%u us Cel:%u us TF:%u cm %s\r\n",
         (unsigned)lidar.measurement.distance_cm, (unsigned)lidar.measurement.strength,
         lidar_status, (unsigned long)lidar_age,
         (unsigned long)lidar.frames_ok, (unsigned long)lidar.frames_bad,
@@ -190,7 +205,9 @@ void StartDefaultTask(void *argument)
         radar_status, (unsigned long)radar_age,
         (unsigned long)radar.frames_ok, (unsigned long)radar.frames_bad,
         (unsigned long)radar.rx.raw_bytes, (unsigned long)radar.rx.dropped_bytes,
-        (unsigned long)radar.rx.uart_errors, (unsigned long)radar.rx.restart_errors);
+        (unsigned long)radar.rx.uart_errors, (unsigned long)radar.rx.restart_errors,
+        (unsigned)pan.pulse_us, (unsigned)pan.target_us,
+        (unsigned)pan.distance_cm, pan_status);
 
     if (len > 0) {
       size_t tx_length = (size_t)len < sizeof(uart_buf) ?
@@ -199,7 +216,7 @@ void StartDefaultTask(void *argument)
                               (uint16_t)tx_length, 100);
     }
     HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_5);
-    vTaskDelayUntil(&next_wake, pdMS_TO_TICKS(100));
+    vTaskDelayUntil(&next_wake, pdMS_TO_TICKS(TELEMETRY_PERIOD_MS));
   }
   /* USER CODE END StartDefaultTask */
 }

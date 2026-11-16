@@ -50,6 +50,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Core/Src/sensor_protocol.c
     Core/Src/sensor_uart.c
     Core/Src/sensor_callbacks.c
+    Core/Src/pan_servo.c
 )
 
 # Add include paths
