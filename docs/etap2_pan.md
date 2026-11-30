@@ -1,121 +1,129 @@
-﻿# Etap 2: PAN sterowany odległością z TFmini
+﻿# Etap 2: maszyna stanów i skanowanie PAN
+
+Ten dokument opisuje wcześniejszy etap samego skanowania. Aktualny program
+SCAN–VERIFY–ACQUIRE–TRACK–LOST, konfigurację i testy opisuje
+[instrukcja uruchomienia](uruchomienie_systemu.md).
 
 Serwo MG90S jest podłączone do **PB6 / TIM4 CH1**. Masa zasilacza serwa
 jest połączona z GND serwa i GND płytki STM32.
 
-## Działanie po uruchomieniu
+## Stan systemu
 
-`PanServoTask` uruchamia PWM z impulsem środkowym 1500 µs. Następnie co 20 ms
-pobiera kopię najnowszej próbki TFmini i wyznacza z niej docelowy impuls:
+Domyślnym i obecnie jedynym stanem systemu jest `TOWER_STATE_SCANNING`
+(`SKANOWANIE`). Kolejne stany i warunki przejścia dodajemy w
+`tower_control.c`, w funkcji `TowerControl_Update()`.
 
-| Poprawny pomiar TFmini | Docelowy impuls PAN |
+Skanowanie ma trzy fazy ruchu:
+
+1. `TOWER_SCAN_POSITIONING_START`: dojazd ze środka do początku zakresu.
+2. `TOWER_SCAN_FORWARD`: przejazd 0° -> 180° w 8 sekund.
+3. `TOWER_SCAN_BACKWARD`: przejazd 180° -> 0° w 8 sekund.
+
+Po powrocie do 0° natychmiast rozpoczyna się kolejny przejazd do 180°.
+Pełny cykl trwa **16 sekund**, bez dodatkowych pauz na krańcach.
+Fazy ruchu należą do stanu SKANOWANIE.
+
+TFmini i C4001 nadal odbierają pomiary i publikują je do telemetrii.
+Skanowanie jest niezależne od ich odczytów oraz statusów.
+Testowe sterowanie odległością zostało zastąpione maszyną stanów.
+Logika wykrywania i śledzenia obiektu nie jest jeszcze dodana.
+
+## Uruchomienie i przebieg ruchu
+
+PWM zaczyna od impulsu środkowego 1500 µs. Następnie polecenie stopniowo
+przechodzi do 500 µs. Przy obecnej kalibracji ten dojazd trwa około 4 s.
+Od osiągnięcia początku zakresu liczymy pierwszy przejazd 8 s.
+
+| Czas od rozpoczęcia przejazdu od 0° | Impuls | Nominalny kąt zadany | Kierunek |
+| --- | --- | --- | --- |
+| 0 s | 500 µs | 0° | do 180° |
+| 2 s | 1000 µs | 45° | do 180° |
+| 4 s | 1500 µs | 90° | do 180° |
+| 6 s | 2000 µs | 135° | do 180° |
+| 8 s | 2500 µs | 180° | nawrót do 0° |
+| 12 s | 1500 µs | 90° | do 0° |
+| 16 s | 500 µs | 0° | kolejny przejazd do 180° |
+
+Położenie zadane wynika z upływu czasu `HAL_GetTick()`, a nie z liczby
+wykonań pętli. Chwilowe opóźnienie zadania nie wydłuża kolejnych cykli.
+Kod uwzględnia zawinięcie 32-bitowego licznika czasu.
+Aktualizacja polecenia następuje co 20 ms; przy obecnych impulsach
+odpowiada to zwykle zmianie o 5 µs na aktualizację.
+
+500–2500 µs pozostaje wstępnie przyjętym zakresem dla nominalnych 180°,
+opisanym w [karcie MG90S firmy Shenzhen Sky Star](https://www.tinytronics.nl/product_files/000263_Data_Sheet_of_MG90S_Analog_Servo_Motor.pdf).
+Rzeczywiste kąty wymagają kalibracji konkretnego egzemplarza.
+STM32 nie odczytuje położenia wału. Również dojazd początkowy opisuje
+przebieg polecenia, a nie potwierdzone mechanicznie osiągnięcie 0°.
+Jeżeli serwo na krańcu dobija do ogranicznika lub stale buczy,
+przerwij próbę i zawęź MIN_US/MAX_US.
+
+## Podział kodu i zadań
+
+| Element | Odpowiedzialność |
 | --- | --- |
-| 20 cm i mniej | 1300 µs |
-| 40 cm | 1400 µs |
-| 60 cm | 1500 µs |
-| 80 cm | 1600 µs |
-| 100 cm i więcej | 1700 µs |
+| `tower_control.c` | Maszyna stanów, fazy skanowania, obliczanie ruchu w czasie i publikacja stanu. |
+| `pan_servo.c` | Uruchomienie PWM, kontrola zakresu impulsów i wpisywanie polecenia do TIM4 CH1. |
+| `freertos.c` | Tworzenie zadań i kolejek oraz wysyłanie telemetrii. |
 
-Pomiędzy progami obowiązuje zależność liniowa, z zaokrągleniem do 1 µs.
-Mapowanie jest ograniczone do MIN/MAX nawet wtedy, gdy poprawna odległość
-wykracza poza 20–100 cm. Rzeczywiste kąty wału wymagają kalibracji.
+`TowerTask` wykonuje `TowerControl_Task(&htim4)`, ma priorytet Normal
+i stos 1024 B. To jedyny właściciel wyjścia PAN. Zastępuje wcześniejsze
+`PanServoTask`. Zadania aplikacji to: `TFminiTask`, `C4001Task`,
+`TowerTask` i `defaultTask`.
 
-Zmiana impulsu wynosi maksymalnie 5 µs na iterację co 20 ms. Zmiana celu
-mniejsza niż 5 µs jest pomijana, aby ograniczyć drobne korekty od szumu.
-Pierwsza poprawna próbka po starcie lub utracie danych ustawia cel bez tej
-martwej strefy. Punkty końcowe MIN/MAX są zawsze osiągalne.
-
-Do sterowania używana jest wyłącznie próbka, która istnieje, ma ustawioną
-ważność i nie jest starsza niż `TFMINI_STALE_MS` (obecnie 300 ms).
-Przy niepoprawnej lub nieaktualnej próbce cel zostaje ustawiony na ostatnio
-zadany impuls. Program przestaje go zmieniać i utrzymuje to polecenie.
-Dotyczy to także sytuacji utraty danych podczas ruchu do wcześniejszego celu.
-Bez pierwszej poprawnej próbki utrzymywany jest środek 1500 µs.
-
-Odczyty `0–1 cm / NIEWAZNY` nie sterują serwem. Do próby użyj celu w poprawnym
-zakresie czujnika, np. kolejno około 20, 60 i 100 cm przed LiDAR-em.
-
-To mapowanie odległości na położenie głowicy. Obrót LiDAR-u może zmienić
-fragment sceny, który jest mierzony; aktualna funkcja nie wyznacza kierunku
-obiektu na podstawie samej odległości.
+Stan jest publikowany przez statyczną kolejkę długości 1.
+`TowerControl_GetState()` pobiera spójną kopię przez `xQueuePeek()`.
+Telemetria nie zmienia ruchu. PWM jest generowane sprzętowo z częstotliwością
+50 Hz i rozdzielczością 1 µs. Kanał TILT pozostaje nieuruchomiony.
+Tworzenie zadania i kolejki znajduje się w sekcjach `USER CODE` w `freertos.c`.
 
 ## Konfiguracja
 
-W `Core/Inc/pan_servo.h`:
+Czas i okres sterowania w `Core/Inc/tower_control.h`:
 
 ```c
-#define PAN_SERVO_MIN_US             1300U
-#define PAN_SERVO_CENTER_US          1500U
-#define PAN_SERVO_MAX_US             1700U
-#define PAN_SERVO_STEP_US            5U
-#define PAN_SERVO_UPDATE_MS          20U
-#define PAN_SERVO_DISTANCE_NEAR_CM   20U
-#define PAN_SERVO_DISTANCE_FAR_CM    100U
-#define PAN_SERVO_TARGET_DEADBAND_US 5U
-#define PAN_SERVO_DISTANCE_REVERSED  0
+#define TOWER_CONTROL_UPDATE_MS 20U
+#define TOWER_SCAN_SWEEP_MS     8000U
 ```
 
-Zmień NEAR_CM i FAR_CM, aby dopasować przedział odległości.
-`PAN_SERVO_DISTANCE_REVERSED = 1` odwraca zależność: blisko -> MAX_US,
-daleko -> MIN_US. STEP_US określa szybkość zmian polecenia, a DEADBAND_US
-martwą strefę celu (0 wyłącza ją). CENTER_US to impuls początkowy.
+Kalibracja zakresu w `Core/Inc/pan_servo.h`:
 
-Dawny jednorazowy test startowy został zastąpiony sterowaniem z TFmini.
+```c
+#define PAN_SERVO_MIN_US        500U
+#define PAN_SERVO_CENTER_US     1500U
+#define PAN_SERVO_MAX_US        2500U
+```
+
+Zmiana MIN_US/MAX_US nie zmienia czasu jednego przejazdu: nadal wynosi
+`TOWER_SCAN_SWEEP_MS`. Impuls środkowy musi mieścić się pomiędzy nimi.
 
 ## Telemetria
 
 Przykładowa końcówka linii:
 
 ```text
-[PAN] PWM:1475 us Cel:1500 us TF:60 cm TFMINI_RUCH
-[PAN] PWM:1500 us Cel:1500 us TF:60 cm TFMINI_HOLD
-[PAN] PWM:1500 us Cel:1500 us TF:0 cm BRAK_TFMINI
+[SYS] Stan:SKANOWANIE | [PAN] PWM:1000 us Cel:500 us Kat_zad:45.0 deg DOJAZD_DO_0
+[SYS] Stan:SKANOWANIE | [PAN] PWM:1500 us Cel:2500 us Kat_zad:90.0 deg 0->180
+[SYS] Stan:SKANOWANIE | [PAN] PWM:2500 us Cel:500 us Kat_zad:180.0 deg 180->0
 ```
 
-- `PWM`: ostatnia wartość wpisana do rejestru porównania timera.
-- `Cel`: impuls wyznaczony z odległości, po uwzględnieniu martwej strefy.
-- `TF`: ostatnia odległość odczytana przez zadanie PAN. Może nieznacznie różnić
-  się od odległości w części `[LiDAR]`, ponieważ zadania pobierają dane w różnych chwilach.
-- `TFMINI_RUCH`: polecenie PWM stopniowo zmienia się w kierunku celu.
-- `TFMINI_HOLD`: polecenie PWM osiągnęło cel.
-- `BRAK_TFMINI`: brak poprawnej, świeżej próbki; polecenie PWM jest utrzymywane.
-- `START`: PWM jeszcze nie zostało uruchomione przez zadanie.
+- `PWM`: ostatnia wartość wpisana do rejestru porównania timera;
+  preload stosuje ją od następnego okresu PWM.
+- `Cel`: koniec bieżącego kierunku ruchu; na krańcu zmienia się na przeciwny.
+- `Kat_zad`: nominalny kąt z impulsu, nie zmierzony kąt wału.
+- `DOJAZD_DO_0`: początkowy dojazd do początku zakresu.
+- `0->180` / `180->0`: kierunek bieżącego przejazdu.
+- `Stan:START`: zadanie nie opublikowało jeszcze uruchomionego PWM.
 
-Podawany impuls i status ruchu opisują polecenia, nie pomiar kąta wału.
-Sterowanie aktualizuje się co 20 ms; okres telemetrii nadal ustawia
-`TELEMETRY_PERIOD_MS` w `freertos.c` (obecnie 1000 ms).
-
-## API dla przyszłych zadań sterowania
-
-```c
-#include "pan_servo.h"
-
-bool accepted = PanServo_SetTargetUs(1450); // Wlacza tryb reczny.
-bool automatic = PanServo_UseTFmini();     // Powrot do sterowania z TFmini.
-```
-
-Nie wywołuj obu funkcji kolejno, jeśli zamierzasz pozostać w trybie ręcznym:
-przykład pokazuje dwie osobne możliwości. Kolejka przechowuje ostatnie polecenie.
-Cel ręczny poza MIN_US..MAX_US jest odrzucany. Tryb ręczny zachowuje stopniową
-zmianę impulsu, a telemetria pokazuje `RECZNY_RUCH` lub `RECZNY_HOLD`.
-Pole `TF` w tym trybie pozostaje ostatnim odczytem z pracy automatycznej.
-
-`PanServo_GetState()` udostępnia spójną kopię stanu. Funkcje API są przeznaczone
-dla zadań, nie przerwań. Obie kolejki są statyczne, zadanie ma 1024 B stosu.
-
-PWM jest generowane sprzętowo przez TIM4 z częstotliwością 50 Hz i rozdzielczością
-1 µs. Kanał TILT pozostaje nieuruchomiony. Tworzenie zadania i kolejek znajduje
-się w sekcjach `USER CODE` w `freertos.c`.
+Okres wydruków ustawia `TELEMETRY_PERIOD_MS` w `freertos.c` (1000 ms).
+Nie jest on okresem aktualizacji serwa.
 
 ## Próba sprzętowa
 
 1. Wgraj firmware i otwórz monitor 115200 8N1.
-2. Ustaw przed LiDAR-em cel około 60 cm od czujnika i sprawdź status `OK`.
-   Cel PAN powinien wynosić około 1500 µs.
-3. Zbliż cel do około 20 cm: cel PAN powinien dążyć do 1300 µs.
-4. Oddal cel do około 100 cm: cel PAN powinien dążyć do 1700 µs.
-5. Sprawdź ograniczenie na poprawnych odległościach poniżej 20 i powyżej 100 cm.
-6. Przerwij transmisję TFmini lub uzyskaj pomiar `NIEWAZNY`. Przy braku transmisji
-   po upływie 300 ms powinien pojawić się status `BRAK_TFMINI`, a cel i PWM
-   powinny zrównać się na ostatnim zadanym impulsie.
-7. Przywróć poprawny pomiar: sterowanie odległością powinno wrócić automatycznie.
+2. Poczekaj na zakończenie `DOJAZD_DO_0` — około 4 s przy obecnych impulsach.
+3. Zmierz czas od jednego krańca do drugiego: powinien wynosić około 8 s.
+   Pełny powrót do tego samego krańca powinien trwać około 16 s.
+4. Sprawdź powtarzanie nawrotów przez kilka cykli i rzeczywisty zakres kątowy.
+5. Zmieniaj odległość przed czujnikiem. Skanowanie powinno przebiegać nadal
+   w tym samym rytmie, niezależnie od statusów czujników.

@@ -3,12 +3,17 @@
 
 #include "sensor_protocol.h"
 #include "sensor_uart.h"
+#include "system_config.h"
 
-#define TFMINI_STALE_MS 300U
+#define TFMINI_STALE_MS LIDAR_MAX_AGE_MS
 
 typedef struct {
     TFMini_Measurement_t measurement;
     uint32_t received_ms;  /* UART frame completion time, not exposure time. */
+    uint32_t measurement_ms; /* Estimated exposure time: RX minus configured delay. */
+    uint16_t pan_angle_tenths, tilt_angle_tenths;
+    uint16_t angle_uncertainty_tenths;
+    bool orientation_valid;
     uint32_t frames_ok;
     uint32_t frames_bad;
     bool has_sample;

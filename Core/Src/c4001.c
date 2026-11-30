@@ -14,13 +14,12 @@ bool C4001_Create(void)
     return latest_sample != NULL && SensorUart_Create(&receiver);
 }
 
-static void C4001_SendCmd(UART_HandleTypeDef *huart, const char *command)
+static bool C4001_SendCmd(UART_HandleTypeDef *huart, const char *command)
 {
-    if (HAL_UART_Transmit(huart, (const uint8_t *)command,
-                          (uint16_t)strlen(command), 100) != HAL_OK) {
-        Error_Handler();
-    }
+    bool sent = HAL_UART_Transmit(huart, (const uint8_t *)command,
+                          (uint16_t)strlen(command), 100) == HAL_OK;
     osDelay(pdMS_TO_TICKS(50));
+    return sent;
 }
 
 void C4001_Task(void *argument)
@@ -35,12 +34,15 @@ void C4001_Task(void *argument)
     /* Listen before configuration. The queue collects replies and samples
      * while this task waits between commands. Actual mode comes from frames.
      */
-    if (SensorUart_Start(&receiver, huart) != HAL_OK) {
-        Error_Handler();
+    while (SensorUart_Start(&receiver, huart) != HAL_OK) {
+        osDelay(pdMS_TO_TICKS(50U));
     }
-    C4001_SendCmd(huart, "sensorStop\r\n");
-    C4001_SendCmd(huart, "setRunApp 1\r\n");
-    C4001_SendCmd(huart, "sensorStart\r\n");
+    if (!C4001_SendCmd(huart, "sensorStop\r\n")) data.config_errors++;
+    if (!C4001_SendCmd(huart, "setRunApp 1\r\n")) data.config_errors++;
+    if (!C4001_SendCmd(huart, "sensorStart\r\n")) data.config_errors++;
+    /* Missing sensors must not stop unrelated tasks. Report failed TX;
+     * protocol mode and freshness still come from actual received frames. */
+    (void)xQueueOverwrite(latest_sample, &data);
 
     for (;;) {
         SensorUartByte_t byte;

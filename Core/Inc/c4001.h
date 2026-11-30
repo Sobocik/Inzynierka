@@ -3,14 +3,16 @@
 
 #include "sensor_protocol.h"
 #include "sensor_uart.h"
+#include "system_config.h"
 
-#define C4001_STALE_MS 500U
+#define C4001_STALE_MS RADAR_MAX_AGE_MS
 
 typedef struct {
     C4001_Measurement_t measurement;
     uint32_t received_ms;
     uint32_t frames_ok;
     uint32_t frames_bad;
+    uint32_t config_errors;
     bool has_sample;
     SensorUartStats_t rx;
 } C4001_Data_t;

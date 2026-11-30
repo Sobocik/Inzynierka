@@ -1,4 +1,6 @@
 #include "tfmini.h"
+#include "tower_control.h"
+#include "task.h"
 
 static SensorUart_t receiver;
 static QueueHandle_t latest_sample;
@@ -20,8 +22,8 @@ void TFMini_Task(void *argument)
     uint32_t previous_ms = 0;
     bool have_previous = false;
 
-    if (SensorUart_Start(&receiver, (UART_HandleTypeDef *)argument) != HAL_OK) {
-        Error_Handler();
+    while (SensorUart_Start(&receiver, (UART_HandleTypeDef *)argument) != HAL_OK) {
+        vTaskDelay(pdMS_TO_TICKS(50U));
     }
 
     for (;;) {
@@ -42,6 +44,10 @@ void TFMini_Task(void *argument)
         if (result == SENSOR_PARSE_FRAME) {
             data.frames_ok++;
             data.received_ms = byte.received_ms;
+            data.measurement_ms = byte.received_ms - LIDAR_TRANSPORT_DELAY_MS;
+            data.orientation_valid = TowerControl_GetOrientation(data.measurement_ms,
+                &data.pan_angle_tenths, &data.tilt_angle_tenths);
+            data.angle_uncertainty_tenths = ANGLE_UNCERTAINTY_TENTHS;
             data.has_sample = true;
         } else if (result == SENSOR_PARSE_ERROR) {
             data.frames_bad++;

@@ -51,6 +51,13 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Core/Src/sensor_uart.c
     Core/Src/sensor_callbacks.c
     Core/Src/pan_servo.c
+    Core/Src/tower_control.c
+    Core/Src/scan_motion.c
+    Core/Src/motion_history.c
+    Core/Src/system_fsm.c
+    Core/Src/background_map.c
+    Core/Src/object_detection.c
+    Core/Src/target_tracking.c
 )
 
 # Add include paths

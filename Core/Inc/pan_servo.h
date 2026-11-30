@@ -3,53 +3,41 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "stm32f4xx_hal.h"
+#include "system_config.h"
 
-/* Poczatkowy zakres do uruchomienia PAN; jednostka: mikrosekundy.
- * Rzeczywiste katy ustalimy podczas kalibracji mechanizmu.
+/* Wstepne impulsy dla nominalnego zakresu 0..180 stopni MG90S.
+ * Jednostka: mikrosekundy. MIN/MAX wymagaja kalibracji konkretnego serwa;
+ * zadany impuls nie jest pomiarem kata walu.
  */
-#define PAN_SERVO_MIN_US           1300U
-#define PAN_SERVO_CENTER_US        1500U
-#define PAN_SERVO_MAX_US           1700U
-#define PAN_SERVO_STEP_US          5U
-#define PAN_SERVO_UPDATE_MS        20U
+#define PAN_SERVO_MIN_US           PAN_PWM_MIN_US
+#define PAN_SERVO_CENTER_US        PAN_PWM_CENTER_US
+#define PAN_SERVO_MAX_US           PAN_PWM_MAX_US
+#define TILT_SERVO_MIN_US          TILT_PWM_MIN_US
+#define TILT_SERVO_CENTER_US       TILT_PWM_CENTER_US
+#define TILT_SERVO_MAX_US          TILT_PWM_MAX_US
 
-/* Mapowanie odleglosci TFmini na MIN_US..MAX_US. */
-#define PAN_SERVO_DISTANCE_NEAR_CM 20U
-#define PAN_SERVO_DISTANCE_FAR_CM  100U
-#define PAN_SERVO_TARGET_DEADBAND_US 5U
-
-/* 1 odwraca kierunek: blisko -> MAX_US, daleko -> MIN_US. */
-#ifndef PAN_SERVO_DISTANCE_REVERSED
-#define PAN_SERVO_DISTANCE_REVERSED 0
-#endif
-
-typedef enum {
-    PAN_SERVO_MODE_TFMINI,
-    PAN_SERVO_MODE_MANUAL
-} PanServo_Mode_t;
-
-typedef struct {
-    uint16_t pulse_us;         /* Impuls zadany na PWM, nie pomiar polozenia. */
-    uint16_t target_us;
-    uint16_t distance_cm;      /* Ostatnia probka odczytana przez zadanie PAN. */
-    PanServo_Mode_t mode;
-    bool started;
-    bool input_valid;         /* Probka TFmini jest poprawna i swieza. */
-    bool moving;              /* Trwa zmiana impulsu zadanego. */
-} PanServo_State_t;
-
-/* Wywolac przed uruchomieniem schedulera. */
-bool PanServo_Create(void);
-
-/* Argument zadania: &htim4. Wyjscie: TIM4 CH1, PB6. */
-void PanServo_Task(void *argument);
-
-/* API dla innych zadan: nowy cel wlacza sterowanie reczne.
- * Zwraca false dla celu poza MIN_US..MAX_US lub przed Create().
+/* Wylacznym wlascicielem PWM jest TowerControl_Task. TIM4 CH1 / PB6.
+ * Start sprawdza konfiguracje timera: 1 us na takt i okres 20 ms.
  */
-bool PanServo_SetTargetUs(uint16_t target_us);
-/* Powrot ze sterowania recznego do odleglosci TFmini. */
-bool PanServo_UseTFmini(void);
-bool PanServo_GetState(PanServo_State_t *state);
+bool PanServo_Start(TIM_HandleTypeDef *timer, uint16_t initial_us);
+bool PanServo_WritePulseUs(TIM_HandleTypeDef *timer, uint16_t pulse_us);
+
+/* Starts PAN and, if TILT_ENABLE, TILT (TIM4 CH2 / PB7).
+ * Initial pulses are preloaded before either channel is enabled.
+ * TILT stays at the configured fixed position; only the owner task may change it.
+ */
+bool PanTilt_Start(TIM_HandleTypeDef *timer);
+/* Returns false when disabled or outside the calibrated pulse limits. */
+bool TiltServo_WritePulseUs(TIM_HandleTypeDef *timer, uint16_t pulse_us);
+
+/* Kat nominalny w dziesiatych czesciach stopnia, ograniczony do 0..1800.
+ * To przeliczenie polecenia PWM, nie pomiar polozenia serwa.
+ */
+uint16_t PanServo_PulseToAngleTenths(uint16_t pulse_us);
+uint16_t PanServo_AngleTenthsToPulse(uint16_t angle_tenths);
+/* Nominal TILT project coordinates: 0..900 (0..90 degrees). */
+uint16_t TiltServo_PulseToAngleTenths(uint16_t pulse_us);
+uint16_t TiltServo_AngleTenthsToPulse(uint16_t angle_tenths);
 
 #endif

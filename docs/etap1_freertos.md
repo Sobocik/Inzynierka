@@ -3,8 +3,9 @@
 Cel projektu: fuzja TFmini-S i C4001, predykcja ruchu jednego obiektu oraz
 sterowanie wspólną głowicą PAN–TILT z dwoma serwami MG90S.
 
-Ten etap przygotowuje odbiór i przekazywanie pomiarów. Fuzja, predykcja,
-skanowanie oraz sterowanie serwami będą kolejnymi etapami.
+Ten etap opisuje odbiór i przekazywanie pomiarów. Aktualna maszyna stanów
+i skanowanie PAN są opisane w `docs/etap2_pan.md`. Fuzja i predykcja
+pozostają kolejnymi etapami.
 
 ## Co wykonuje każdy wątek
 
@@ -14,6 +15,7 @@ Zadania powstają w `MX_FREERTOS_Init()` w `Core/Src/freertos.c`.
 | --- | --- | --- | --- |
 | `TFminiTask` | Normal | 2048 B | Czeka na bajty USART1, składa i ocenia ramki LiDAR-u. |
 | `C4001Task` | Normal | 2048 B | Konfiguruje radar, czeka na bajty UART4 i parsuje linie. |
+| `TowerTask` | Normal | 2048 B | Maszyna SCAN–VERIFY–ACQUIRE–TRACK–LOST i PAN–TILT, aktualizacja co 20 ms. |
 | `defaultTask` / `StartDefaultTask` | BelowNormal | 2048 B | Telemetria i LED, harmonogram co 1000 ms. |
 
 Okres wydruków ustawia `TELEMETRY_PERIOD_MS` w `Core/Src/freertos.c`.
