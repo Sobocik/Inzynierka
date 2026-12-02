@@ -51,6 +51,10 @@ void C4001_Task(void *argument)
         }
         if (byte.stream_id != stream_id ||
             (have_previous && (uint32_t)(byte.received_ms - previous_ms) > 100U)) {
+            if (parser.index != 0U) {
+                data.frames_bad++;
+                (void)xQueueOverwrite(latest_sample, &data);
+            }
             C4001_ParserReset(&parser);
         }
         stream_id = byte.stream_id;

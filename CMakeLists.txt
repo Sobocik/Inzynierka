@@ -58,6 +58,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Core/Src/background_map.c
     Core/Src/object_detection.c
     Core/Src/target_tracking.c
+    Core/Src/kalman_filter.c
 )
 
 # Add include paths

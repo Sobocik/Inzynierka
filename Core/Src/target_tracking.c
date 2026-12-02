@@ -38,18 +38,21 @@ static uint16_t TargetTracking_LimitAngle(int32_t angle)
 
 static bool TargetTracking_Associated(const TargetTracker_t *tracker,
                                       const TargetObservation_t *observation,
-                                      uint32_t elapsed_ms)
+                                      uint32_t elapsed_ms, KalmanFilter *corrected)
 {
-    int32_t expected_angle = tracker->angle_tenths;
     int32_t expected_distance = tracker->distance_cm;
+    KalmanPrediction prediction;
+    KalmanPredictionMode mode = tracker->reacquiring ?
+        KALMAN_PREDICT_COAST : KALMAN_PREDICT_MEASUREMENT;
+    if (!KalmanFilter_Predict(&tracker->filter, observation->received_ms, mode, &prediction))
+        return false;
     if (tracker->velocity_valid) {
-        /* Association predicts to the observation time. The public display /
-         * steering prediction below has a shorter, explicitly limited horizon.
-         */
-        expected_angle += (int32_t)tracker->angular_velocity_tenths_s *
-                          (int32_t)elapsed_ms / 1000;
+        uint32_t prediction_ms = elapsed_ms;
+        if (tracker->reacquiring && prediction_ms > TARGET_PREDICTION_HORIZON_MS) {
+            prediction_ms = TARGET_PREDICTION_HORIZON_MS;
+        }
         expected_distance += (int32_t)tracker->radial_velocity_cm_s *
-                             (int32_t)elapsed_ms / 1000;
+                             (int32_t)prediction_ms / 1000;
     }
     uint32_t gate_time = elapsed_ms < TARGET_PREDICTION_HORIZON_MS ?
                          elapsed_ms : TARGET_PREDICTION_HORIZON_MS;
@@ -58,13 +61,17 @@ static bool TargetTracking_Associated(const TargetTracker_t *tracker,
     uint32_t angle_gate = TARGET_ASSOCIATION_ANGLE_TENTHS +
                          TARGET_MAX_ANGULAR_SPEED_TENTHS_S * gate_time / 1000U;
 
-    /* Bounds cannot prove physical identity when two targets overlap. They
-     * deliberately prevent an unbounded LOST gate from admitting any surface.
+    float measured_deg = (float)observation->angle_tenths / 10.0f;
+    float angle_difference = measured_deg - prediction.angle_deg;
+    if (angle_difference < 0.0f) angle_difference = -angle_difference;
+    /* Absolute bounds supplement the normalized Kalman innovation gate. A
+     * large LOST covariance must not permit arbitrary nearby target swapping.
+     * They are gates around the SAME Kalman mean, never a second angle model.
      */
-    return TargetTracking_Abs((int32_t)observation->distance_cm - expected_distance) <=
-               distance_gate &&
-           TargetTracking_Abs((int32_t)observation->angle_tenths - expected_angle) <=
-               angle_gate;
+    if (TargetTracking_Abs((int32_t)observation->distance_cm - expected_distance) > distance_gate ||
+        angle_difference * 10.0f > (float)angle_gate) return false;
+    *corrected = tracker->filter;
+    return KalmanFilter_Update(corrected, measured_deg, observation->received_ms, mode);
 }
 
 void TargetTracking_Reset(TargetTracker_t *tracker)
@@ -88,6 +95,8 @@ bool TargetTracking_Observe(TargetTracker_t *tracker,
     }
 
     uint32_t elapsed_ms = 0U;
+    KalmanFilter corrected = {0};
+    bool filter_updated = false;
     if (tracker->has_sample) {
         elapsed_ms = observation->received_ms - tracker->last_received_ms;
         if (observation->pass_id == tracker->last_pass_id || elapsed_ms == 0U ||
@@ -97,7 +106,7 @@ bool TargetTracking_Observe(TargetTracker_t *tracker,
         const uint32_t maximum_gap = tracker->reacquiring ?
             TARGET_REACQUIRE_MAX_GAP_MS : TARGET_HISTORY_MAX_GAP_MS;
         if (elapsed_ms > maximum_gap ||
-            !TargetTracking_Associated(tracker, observation, elapsed_ms)) {
+            !TargetTracking_Associated(tracker, observation, elapsed_ms, &corrected)) {
             if (tracker->confirmed || tracker->reacquiring) {
                 /* Never replace a known identity by an unrelated nearby hit. */
                 return false;
@@ -107,8 +116,13 @@ bool TargetTracking_Observe(TargetTracker_t *tracker,
              */
             TargetTracking_Reset(tracker);
             elapsed_ms = 0U;
+        } else {
+            filter_updated = true;
         }
     }
+
+    if (!filter_updated && !KalmanFilter_Init(&corrected,
+        (float)observation->angle_tenths / 10.0f, 0.0f, observation->received_ms)) return false;
 
     if (tracker->confirmations < TARGET_CONFIRM_PASSES) {
         tracker->confirmations++;
@@ -116,16 +130,19 @@ bool TargetTracking_Observe(TargetTracker_t *tracker,
     bool confirmed = tracker->confirmations >= TARGET_CONFIRM_PASSES;
     if (confirmed && tracker->has_sample &&
         elapsed_ms >= TARGET_VELOCITY_MIN_INTERVAL_MS) {
-        tracker->angular_velocity_tenths_s = TargetTracking_LimitVelocity(
-            ((int32_t)observation->angle_tenths - tracker->angle_tenths) * 1000 /
-                (int32_t)elapsed_ms,
-            TARGET_MAX_ANGULAR_SPEED_TENTHS_S);
+        /* Range is not part of this azimuth filter. Its simple radial gate
+         * retains the existing distance-history derivative. */
         tracker->radial_velocity_cm_s = TargetTracking_LimitVelocity(
             ((int32_t)observation->distance_cm - tracker->distance_cm) * 1000 /
                 (int32_t)elapsed_ms,
             TARGET_MAX_RADIAL_SPEED_CM_S);
-        tracker->velocity_valid = true;
     }
+    tracker->filter = corrected;
+    float rate_tenths = corrected.rate_dps * 10.0f;
+    tracker->angular_velocity_tenths_s = TargetTracking_LimitVelocity(
+        (int32_t)(rate_tenths < 0.0f ? rate_tenths - 0.5f : rate_tenths + 0.5f),
+        TARGET_MAX_ANGULAR_SPEED_TENTHS_S);
+    tracker->velocity_valid = confirmed;
     tracker->angle_tenths = observation->angle_tenths;
     tracker->distance_cm = observation->distance_cm;
     tracker->last_received_ms = observation->received_ms;
@@ -152,15 +169,26 @@ uint16_t TargetTracking_PredictAngle(const TargetTracker_t *tracker, uint32_t no
     if (tracker == NULL || !tracker->has_sample) {
         return 900U;
     }
-    uint32_t elapsed_ms = now_ms - tracker->last_received_ms;
-    if (elapsed_ms > TARGET_PREDICTION_HORIZON_MS) {
-        elapsed_ms = TARGET_PREDICTION_HORIZON_MS;
-    }
-    int32_t angle = tracker->angle_tenths;
-    if (tracker->velocity_valid) {
-        angle += (int32_t)tracker->angular_velocity_tenths_s * (int32_t)elapsed_ms / 1000;
-    }
-    return TargetTracking_LimitAngle(angle);
+    KalmanPrediction prediction;
+    if (!KalmanFilter_Predict(&tracker->filter, now_ms, KALMAN_PREDICT_COAST, &prediction))
+        return tracker->angle_tenths; /* Hold the last accepted bearing on failure. */
+    return TargetTracking_LimitAngle((int32_t)(prediction.angle_deg * 10.0f + 0.5f));
+}
+
+bool TargetTracking_GetEstimate(const TargetTracker_t *tracker, uint32_t now_ms,
+                                 TargetEstimate_t *estimate)
+{
+    if (estimate == NULL) return false;
+    *estimate = (TargetEstimate_t){0};
+    if (tracker == NULL || !tracker->has_sample) return false;
+    KalmanPrediction prediction;
+    if (!KalmanFilter_Predict(&tracker->filter, now_ms, KALMAN_PREDICT_COAST, &prediction))
+        return false;
+    *estimate = (TargetEstimate_t){.angle_deg = tracker->filter.angle_deg,
+        .rate_dps = tracker->filter.rate_dps, .predicted_deg = prediction.angle_deg,
+        .variance_deg2 = tracker->filter.p00, .predicted_variance_deg2 = prediction.p00,
+        .valid = true};
+    return true;
 }
 
 void TargetTracking_SearchSector(uint16_t center_tenths, uint16_t half_range_tenths,

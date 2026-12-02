@@ -7,6 +7,7 @@
 #include "system_config.h"
 
 typedef enum { SYSTEM_SCAN, SYSTEM_VERIFY, SYSTEM_ACQUIRE, SYSTEM_TRACK, SYSTEM_LOST } SystemState;
+typedef enum { MAP_POSITIONING, MAP_FIRST_SWEEP, MAP_SECOND_SWEEP, MAP_FROZEN } MapPhase;
 typedef struct {
     uint32_t received_ms, measurement_ms;
     uint16_t distance_cm, angle_tenths;
@@ -14,22 +15,26 @@ typedef struct {
 } SystemLidar;
 typedef struct {
     uint32_t received_ms;
-    uint16_t distance_cm;
+    uint16_t distance_cm, angle_tenths;
     int16_t speed_cms;
-    bool has_sample, present, distance_valid, speed_valid;
+    bool has_sample, present, distance_valid, speed_valid, orientation_valid;
 } SystemRadar;
 typedef struct { SystemLidar lidar; SystemRadar radar; } SystemInputs;
 typedef struct {
     SystemState state;
     ObjectClassification classification;
     TowerControl_ScanPhase_t scan_phase;
+    MapPhase map_phase;
     uint16_t pan_tenths, tilt_tenths, target_tenths, target_distance_cm;
-    uint16_t background_points, search_range_tenths, lidar_angle_tenths;
-    uint32_t transitions, associated_lidar_ms;
-    uint8_t sensor_faults;
+    uint16_t background_points, background_here_distance_cm, search_range_tenths, lidar_angle_tenths;
+    uint16_t candidate_angle_tenths;
+    uint16_t predicted_angle_tenths, estimate_stddev_tenths, prediction_stddev_tenths;
+    int16_t estimated_angle_tenths, estimated_speed_tenths_s;
+    uint32_t transitions, associated_lidar_ms, verify_results;
+    uint8_t sensor_faults, verify_trigger;
     uint8_t background_confidence;
-    bool background_here_valid;
-    bool target_valid, lidar_orientation_valid;
+    bool background_here_valid, background_ready;
+    bool target_valid, lidar_orientation_valid, candidate_valid, estimate_valid;
 } SystemStatus;
 typedef struct {
     uint16_t min_angle, max_angle, candidate_distance;
@@ -42,16 +47,20 @@ typedef struct {
     BackgroundMap_t background;
     ObjectDetection_t verification;
     TargetTracker_t target;
-    SystemInputs event; /* Evidence snapshot at SCAN -> VERIFY. */
     SystemSearch search;
-    uint32_t last_update_ms, entered_ms, verify_started_ms, cooldown_ms;
-    uint32_t last_lidar_ms, last_radar_ms, last_bg_ms, slew_fraction, arrived_ms;
+    uint32_t last_update_ms, entered_ms, cooldown_ms, map_started_ms, suppression_ms;
+    uint32_t last_lidar_ms, last_radar_ms, slew_fraction, arrived_ms;
     uint16_t frozen_angle, saved_scan_angle, candidate_origin_angle, candidate_origin_distance;
-    uint8_t radar_motion_count, changed_count, retries, lost_stage;
-    bool have_lidar, have_radar, cooldown_active, collecting, resume_pending, arrived, candidate_moved;
+    uint16_t radar_sector_angle, last_change_angle, event_lidar_angle, event_lidar_distance;
+    uint16_t suppressed_angle, suppressed_distance;
+    uint8_t radar_motion_count, changed_count, lost_stage;
+    bool have_lidar, have_radar, cooldown_active, resume_pending, arrived, candidate_moved;
+    bool remap_requested, suppression_active;
 } SystemFsm;
 void SystemFsm_Init(SystemFsm *fsm, uint32_t now_ms);
 void SystemFsm_Update(SystemFsm *fsm, const SystemInputs *inputs, uint32_t now_ms);
+/* Applied by the owner at the next normal 0-degree scan boundary. */
+void SystemFsm_RequestBackgroundRemap(SystemFsm *fsm);
 const char *SystemFsm_StateName(SystemState state);
 const char *SystemFsm_ClassificationName(ObjectClassification classification);
 #endif

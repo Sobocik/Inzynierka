@@ -28,6 +28,8 @@ bool PanServo_WritePulseUs(TIM_HandleTypeDef *timer, uint16_t pulse_us);
  * TILT stays at the configured fixed position; only the owner task may change it.
  */
 bool PanTilt_Start(TIM_HandleTypeDef *timer);
+/* Best-effort output shutdown after an actuator fault, owned by TowerTask. */
+void PanTilt_Stop(TIM_HandleTypeDef *timer);
 /* Returns false when disabled or outside the calibrated pulse limits. */
 bool TiltServo_WritePulseUs(TIM_HandleTypeDef *timer, uint16_t pulse_us);
 

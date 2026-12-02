@@ -6,7 +6,8 @@
 #include "motion_history.h"
 #include "sensor_protocol.h"
 #include <stddef.h>
-uint32_t test_cases, test_failures, test_failure_bitmap;
+uint32_t test_cases, test_failures;
+uint64_t test_failure_bitmap;
 uint32_t test_failure_line;
 const char *test_failure_name;
 #define CHECK(condition) do { if (!(condition)) { test_failure_line = __LINE__; return false; } } while (0)
@@ -14,6 +15,7 @@ const char *test_failure_name;
 /* Static storage keeps the bare-metal test runner's stack requirements small. */
 static SystemFsm system_fixture;
 static BackgroundMap_t map_fixture;
+static void ConfirmFlatBackground(SystemFsm *fsm, uint16_t distance);
 
 static SystemInputs Frame(uint32_t now, uint16_t angle, uint16_t lidar_cm,
                            uint16_t radar_cm, int16_t radar_speed)
@@ -36,12 +38,12 @@ static uint16_t Difference(uint16_t first, uint16_t second)
 static bool TriggerRadarVerification(SystemFsm *fsm)
 {
     SystemFsm_Init(fsm, 0U);
-    for (uint32_t now = 0U; now < 5000U; now += CONTROL_PERIOD_MS) {
+    for (uint32_t now = 0U; now < 21000U; now += CONTROL_PERIOD_MS) {
         SystemInputs empty = {0};
         SystemFsm_Update(fsm, &empty, now);
     }
     for (uint32_t frame = 0U; frame < EVENT_CONFIRM_SAMPLES; ++frame) {
-        uint32_t now = 5000U + frame * CONTROL_PERIOD_MS;
+        uint32_t now = 21000U + frame * CONTROL_PERIOD_MS;
         SystemInputs input = Frame(now, fsm->status.pan_tenths, 300U, 300U, 30);
         SystemFsm_Update(fsm, &input, now);
     }
@@ -98,7 +100,7 @@ static bool TestStaticPot(void)
 {
     CHECK(TriggerRadarVerification(&system_fixture));
     VerificationWindow(&system_fixture, false, 300U, 0);
-    CHECK(system_fixture.status.classification == OBJECT_STATIC);
+    CHECK(system_fixture.status.classification == OBJECT_NO_CONFIRM);
     CHECK(system_fixture.status.state == SYSTEM_SCAN);
     CHECK(!system_fixture.status.target_valid);
     CHECK(BackgroundMap_ConfirmedCount(&system_fixture.background) == 0U);
@@ -112,7 +114,7 @@ static bool TestApproachingPerson(void)
 {
     CHECK(TriggerRadarVerification(&system_fixture));
     VerificationWindow(&system_fixture, true, 365U, -60);
-    CHECK(system_fixture.status.classification == OBJECT_MOVING);
+    CHECK(system_fixture.status.classification == OBJECT_SEARCH_RADAR);
     CHECK(system_fixture.status.state == SYSTEM_ACQUIRE);
     CHECK(!system_fixture.status.target_valid);
     return true;
@@ -125,8 +127,8 @@ static bool TestTransverseMotion(void)
 {
     CHECK(TriggerRadarVerification(&system_fixture));
     VerificationWindow(&system_fixture, false, 300U, 30);
-    CHECK(system_fixture.status.classification == OBJECT_UNKNOWN);
-    CHECK(system_fixture.status.state != SYSTEM_TRACK);
+    CHECK(system_fixture.status.classification == OBJECT_SEARCH_RADAR);
+    CHECK(system_fixture.status.state == SYSTEM_ACQUIRE);
     CHECK(!system_fixture.status.target_valid);
     CHECK(BackgroundMap_ConfirmedCount(&system_fixture.background) == 0U);
     return true;
@@ -138,23 +140,23 @@ static bool TestTransverseMotion(void)
 static bool TestDataLoss(void)
 {
     SystemFsm_Init(&system_fixture, 0U);
-    SystemInputs repeated = Frame(5000U, 225U, 300U, 300U, 30);
-    for (uint32_t now = 5000U; now <= 6200U; now += CONTROL_PERIOD_MS) {
+    SystemInputs repeated = Frame(21000U, 225U, 300U, 300U, 30);
+    for (uint32_t now = 21000U; now <= 22200U; now += CONTROL_PERIOD_MS) {
         SystemFsm_Update(&system_fixture, &repeated, now);
         CHECK(system_fixture.status.state == SYSTEM_SCAN);
         CHECK(!system_fixture.status.target_valid);
     }
     CHECK(system_fixture.status.sensor_faults != 0U);
     CHECK(BackgroundMap_ConfirmedCount(&system_fixture.background) == 0U);
-    SystemInputs invalid = Frame(6220U, system_fixture.status.pan_tenths, 0U, 300U, 0);
+    SystemInputs invalid = Frame(22220U, system_fixture.status.pan_tenths, 0U, 300U, 0);
     invalid.lidar.valid = false;
-    SystemFsm_Update(&system_fixture, &invalid, 6220U);
+    SystemFsm_Update(&system_fixture, &invalid, 22220U);
     CHECK(system_fixture.status.state == SYSTEM_SCAN);
     CHECK(!system_fixture.status.target_valid);
     return true;
 }
 
-/* Scenario 6: VERIFY pauses the scan time origin. STATIC resumes at the same
+/* Scenario 6: VERIFY pauses the scan time origin. An unconfirmed event resumes at the same
  * angle and in the original direction, then follows the original scan speed.
  */
 static bool TestPauseResume(void)
@@ -236,41 +238,10 @@ static bool TestTwoObjects(void)
 {
     CHECK(TriggerRadarVerification(&system_fixture));
     VerificationWindow(&system_fixture, false, 800U, 40);
-    CHECK(system_fixture.status.classification == OBJECT_UNKNOWN);
-    CHECK(system_fixture.status.state != SYSTEM_TRACK);
+    CHECK(system_fixture.status.classification == OBJECT_SEARCH_RADAR);
+    CHECK(system_fixture.status.state == SYSTEM_ACQUIRE);
     CHECK(!system_fixture.status.target_valid);
     CHECK(BackgroundMap_ConfirmedCount(&system_fixture.background) == 0U);
-    return true;
-}
-
-static bool TestBackgroundInvariants(void)
-{
-    BackgroundMap_Init(&map_fixture);
-    BackgroundPoint point;
-    BackgroundMap_Observe(&map_fixture, 900U, 500U, 1U, true);
-    for (uint32_t duplicate = 0U; duplicate < 20U; ++duplicate)
-        BackgroundMap_Observe(&map_fixture, 900U, 500U, 1U, true);
-    CHECK(!BackgroundMap_Get(&map_fixture, 900U, &point));
-    CHECK(point.candidate_confidence == 1U);
-    BackgroundMap_Observe(&map_fixture, 900U, 500U, 2U, true);
-    CHECK(!BackgroundMap_Get(&map_fixture, 900U, &point));
-    BackgroundMap_Observe(&map_fixture, 900U, 500U, 3U, true);
-    CHECK(BackgroundMap_Get(&map_fixture, 900U, &point));
-    CHECK(point.distance_cm == 500U && BackgroundMap_ConfirmedCount(&map_fixture) == 1U);
-    /* Missing neighbors explicitly prevent pretending a depth edge is motion. */
-    CHECK(!BackgroundMap_IsChange(&map_fixture, 900U, 300U));
-    for (uint32_t pass = 4U; pass <= 10U; ++pass)
-        BackgroundMap_Observe(&map_fixture, 900U, 300U, pass, true);
-    CHECK(BackgroundMap_Get(&map_fixture, 900U, &point));
-    CHECK(point.distance_cm == 500U);
-    BackgroundMap_Observe(&map_fixture, 1000U, 300U, 1U, false);
-    CHECK(!BackgroundMap_Get(&map_fixture, 1000U, &point));
-    CHECK(point.candidate_confidence == 0U);
-    BackgroundMap_Observe(&map_fixture, 1000U, 0U, 2U, true);
-    CHECK(!BackgroundMap_Get(&map_fixture, 1000U, &point));
-    for (uint32_t pass = 11U; pass < 11U + BACKGROUND_CONFIRM_PASSES; ++pass)
-        BackgroundMap_RecordStatic(&map_fixture, 900U, 300U, pass);
-    CHECK(BackgroundMap_Get(&map_fixture, 900U, &point) && point.distance_cm == 300U);
     return true;
 }
 
@@ -289,7 +260,8 @@ static bool TestTrackerInvariants(void)
         CHECK(target.confirmations == confirmations);
     }
     CHECK(target.confirmed && target.velocity_valid);
-    CHECK(TargetTracking_PredictAngle(&target, target.last_received_ms + 500U) == 726U);
+    uint16_t prediction = TargetTracking_PredictAngle(&target, target.last_received_ms + 500U);
+    CHECK(prediction > 720U && prediction < 732U);
     TargetObservation_t unrelated = {.angle_tenths = 1600U, .distance_cm = 900U,
         .received_ms = 3400U, .pass_id = 4U, .valid = true, .evidence = true};
     CHECK(!TargetTracking_Observe(&target, &unrelated, 3400U));
@@ -318,21 +290,27 @@ static bool TestTrackerInvariants(void)
 static bool TestVerificationInvariants(void)
 {
     ObjectDetection_t detection;
-    ObjectDetection_Begin(&detection, 1000U);
+    ObjectDetection_Begin(&detection, 1000U, VERIFY_SOURCE_LIDAR | VERIFY_SOURCE_RADAR);
+    ObjectDetection_AddLidar(&detection, 999U, 300U, true, true);
     for (uint32_t duplicate = 0U; duplicate < 100U; ++duplicate) {
-        ObjectDetection_AddLidar(&detection, 300U, 1000U, true);
-        ObjectDetection_AddRadar(&detection, 300U, 0, 1000U, true, true, true);
+        ObjectDetection_AddLidar(&detection, 1200U, 300U, true, true);
+        ObjectDetection_AddRadar(&detection, 1200U, true);
     }
-    CHECK(detection.lidar_samples == 1U && detection.radar_samples == 1U);
-    CHECK(ObjectDetection_Classify(&detection) == OBJECT_UNKNOWN);
-    ObjectDetection_Begin(&detection, 1000U);
-    for (uint32_t sample = 0U; sample <= 10U; ++sample) {
-        ObjectDetection_AddLidar(&detection, 300U, 1000U + sample * 100U, true);
-        ObjectDetection_AddRadar(&detection, 300U, 0, 1000U + sample * 100U, true, true, true);
-    }
-    CHECK(ObjectDetection_Classify(&detection) == OBJECT_STATIC);
-    ObjectDetection_AddLidar(&detection, 0U, 2020U, false);
-    CHECK(ObjectDetection_Classify(&detection) == OBJECT_UNKNOWN);
+    CHECK(detection.lidar_hits == 1U && detection.radar_hits == 1U);
+    CHECK(ObjectDetection_ClassifyAt(&detection, 1500U) == OBJECT_NO_CONFIRM);
+    ObjectDetection_AddLidar(&detection, 1190U, 300U, true, true);
+    ObjectDetection_AddLidar(&detection, 1501U, 300U, true, true);
+    CHECK(detection.lidar_hits == 1U);
+    ObjectDetection_AddLidar(&detection, 1300U, 350U, true, true);
+    CHECK(detection.lidar_hits == 1U);
+    ObjectDetection_AddLidar(&detection, 1400U, 354U, true, true);
+    CHECK(ObjectDetection_ClassifyAt(&detection, 1500U) == OBJECT_SEARCH_LIDAR);
+    ObjectDetection_AddRadar(&detection, 1300U, true);
+    ObjectDetection_AddRadar(&detection, 1400U, true);
+    CHECK(ObjectDetection_ClassifyAt(&detection, 1500U) == OBJECT_SEARCH_RADAR);
+    ObjectDetection_AddRadar(&detection, 1490U, false);
+    ObjectDetection_AddLidar(&detection, 1490U, 0U, false, false);
+    CHECK(ObjectDetection_ClassifyAt(&detection, 1500U) == OBJECT_NO_CONFIRM);
     return true;
 }
 
@@ -360,14 +338,11 @@ static bool TestWraparound(void)
 static void AcquisitionFixture(void)
 {
     SystemFsm_Init(&system_fixture, 0U);
-    for (uint32_t pass = 1U; pass <= BACKGROUND_CONFIRM_PASSES; ++pass) {
-        for (uint16_t angle = 0U; angle <= 1800U; angle += 10U)
-            BackgroundMap_Observe(&system_fixture.background, angle, 500U, pass, true);
-    }
+    ConfirmFlatBackground(&system_fixture, 500U);
     ScanMotion_Update(&system_fixture.scan, 8000U);
     ScanMotion_Pause(&system_fixture.scan, 8000U);
     system_fixture.status.state = SYSTEM_ACQUIRE;
-    system_fixture.status.classification = OBJECT_MOVING;
+    system_fixture.status.classification = OBJECT_SEARCH_RADAR;
     system_fixture.status.pan_tenths = 900U;
     system_fixture.saved_scan_angle = 900U;
     system_fixture.frozen_angle = 900U;
@@ -511,24 +486,21 @@ static bool TestTFMiniProtocol(void)
 static bool TestVerificationStaleTail(void)
 {
     ObjectDetection_t detection;
-    ObjectDetection_Begin(&detection, 1000U);
-    for (uint32_t sample = 0U; sample <= 10U; ++sample) {
-        ObjectDetection_AddLidar(&detection, 300U, 1000U + sample * 100U, true);
-        ObjectDetection_AddRadar(&detection, 300U, 0, 1000U + sample * 100U, true, true, true);
-    }
-    CHECK(ObjectDetection_ClassifyAt(&detection, 2000U) == OBJECT_STATIC);
-    CHECK(ObjectDetection_Classify(&detection) == OBJECT_STATIC);
-    CHECK(ObjectDetection_ClassifyAt(&detection, 2001U + LIDAR_MAX_AGE_MS) == OBJECT_UNKNOWN);
-    /* Keep LiDAR current so the next rejection is specifically a stale radar. */
-    for (uint32_t now = 2200U; now <= 2600U; now += 200U)
-        ObjectDetection_AddLidar(&detection, 300U, now, true);
-    CHECK(ObjectDetection_Classify(&detection) == OBJECT_STATIC);
-    CHECK(ObjectDetection_ClassifyAt(&detection, 2600U) == OBJECT_UNKNOWN);
-    ObjectDetection_Begin(&detection, 1000U);
-    for (uint32_t sample = 0U; sample <= 10U; ++sample)
-        ObjectDetection_AddRadar(&detection, 300U, 30, 1000U + sample * 100U, true, true, true);
-    CHECK(ObjectDetection_ClassifyAt(&detection, 2000U) == OBJECT_MOVING);
-    CHECK(ObjectDetection_ClassifyAt(&detection, 2001U + RADAR_MAX_AGE_MS) == OBJECT_UNKNOWN);
+    ObjectDetection_Begin(&detection, 1000U, VERIFY_SOURCE_LIDAR);
+    ObjectDetection_AddLidar(&detection, 1010U, 300U, true, true);
+    ObjectDetection_AddLidar(&detection, 1030U, 302U, true, true);
+    CHECK(ObjectDetection_ClassifyAt(&detection, 1500U) == OBJECT_UNKNOWN);
+    ObjectDetection_AddLidar(&detection, 1450U, 302U, true, true);
+    CHECK(ObjectDetection_ClassifyAt(&detection, 1500U) == OBJECT_NO_CONFIRM);
+    ObjectDetection_AddLidar(&detection, 1470U, 303U, true, true);
+    CHECK(ObjectDetection_ClassifyAt(&detection, 1500U) == OBJECT_SEARCH_LIDAR);
+    ObjectDetection_AddLidar(&detection, 1490U, 0U, false, false);
+    CHECK(ObjectDetection_ClassifyAt(&detection, 1500U) == OBJECT_UNKNOWN);
+    ObjectDetection_Begin(&detection, 1000U, VERIFY_SOURCE_RADAR);
+    for (uint32_t now = 1050U; now <= 1450U; now += 100U)
+        ObjectDetection_AddRadar(&detection, now, true);
+    CHECK(ObjectDetection_ClassifyAt(&detection, 1500U) == OBJECT_SEARCH_RADAR);
+    CHECK(ObjectDetection_ClassifyAt(&detection, 1451U + RADAR_MAX_AGE_MS) == OBJECT_UNKNOWN);
     return true;
 }
 
@@ -578,18 +550,269 @@ static bool TestLostRejectsUnrelatedCluster(void)
     return true;
 }
 
+static void ConfirmFlatBackground(SystemFsm *fsm, uint16_t distance)
+{
+    BackgroundMap_Init(&fsm->background);
+    for (uint32_t pass = 1U; pass <= BACKGROUND_CONFIRM_PASSES; ++pass)
+        for (uint16_t angle = 0U; angle <= 1800U; angle += 10U)
+            BackgroundMap_Observe(&fsm->background, angle, distance, pass, true);
+    BackgroundMap_Freeze(&fsm->background);
+    fsm->status.map_phase = MAP_FROZEN;
+}
+
+/* Model the existing integration boundary: an input frame gets its orientation
+ * from the command history at estimated exposure time minus mechanical lag.
+ * No test writes the commanded PAN to make a spatial target appear in view.
+ */
+static SystemInputs AssociatedFrame(const MotionHistory *history, uint32_t now,
+                                    uint16_t distance, int16_t radar_speed)
+{
+    SystemInputs input = Frame(now, 0U, distance, distance, radar_speed);
+    uint16_t tilt;
+    input.lidar.measurement_ms = now - LIDAR_TRANSPORT_DELAY_MS;
+    input.lidar.orientation_valid = MotionHistory_Get(history,
+        input.lidar.measurement_ms - SERVO_LAG_MS - CONTROL_PERIOD_MS,
+        &input.lidar.angle_tenths, &tilt);
+    input.radar.orientation_valid = MotionHistory_Get(history,
+        now - RADAR_TRANSPORT_DELAY_MS - SERVO_LAG_MS - CONTROL_PERIOD_MS,
+        &input.radar.angle_tenths, &tilt);
+    return input;
+}
+
+static bool TestInvalidOrientationExcluded(void)
+{
+    SystemFsm_Init(&system_fixture, 0U);
+    for (uint32_t now = 4000U; now <= 4400U; now += CONTROL_PERIOD_MS) {
+        SystemInputs input = Frame(now, 900U, 300U, 300U, 0);
+        input.lidar.orientation_valid = false;
+        SystemFsm_Update(&system_fixture, &input, now);
+    }
+    BackgroundPoint point;
+    CHECK(!BackgroundMap_Get(&system_fixture.background, 900U, &point));
+    CHECK(point.confidence == 0U);
+    ConfirmFlatBackground(&system_fixture, 600U);
+    for (uint32_t now = 4420U; now <= 4800U; now += CONTROL_PERIOD_MS) {
+        SystemInputs input = Frame(now, 900U, 300U, 300U, 0);
+        input.lidar.orientation_valid = false;
+        SystemFsm_Update(&system_fixture, &input, now);
+        CHECK(system_fixture.status.state == SYSTEM_SCAN);
+        CHECK(!system_fixture.status.lidar_orientation_valid);
+    }
+    AcquisitionFixture();
+    for (uint32_t now = 8020U; now <= 11000U; now += CONTROL_PERIOD_MS) {
+        SystemInputs input = Frame(now, system_fixture.status.pan_tenths, 300U, 300U, 30);
+        input.lidar.orientation_valid = false;
+        SystemFsm_Update(&system_fixture, &input, now);
+        CHECK(system_fixture.status.state != SYSTEM_TRACK && !system_fixture.target.has_sample);
+        CHECK(system_fixture.search.hits == 0U);
+    }
+    return true;
+}
+
+static bool TriggerLidarVerification(void)
+{
+    SystemFsm_Init(&system_fixture, 0U);
+    ConfirmFlatBackground(&system_fixture, 600U);
+    for (uint32_t now = 0U; now <= 8000U; now += CONTROL_PERIOD_MS) {
+        SystemInputs empty = {0};
+        SystemFsm_Update(&system_fixture, &empty, now);
+    }
+    for (uint32_t frame = 1U; frame <= EVENT_CONFIRM_SAMPLES; ++frame) {
+        uint32_t now = 8000U + frame * CONTROL_PERIOD_MS;
+        SystemInputs input = Frame(now, 900U, 300U, 0U, 0);
+        input.radar.has_sample = false;
+        SystemFsm_Update(&system_fixture, &input, now);
+    }
+    return system_fixture.status.state == SYSTEM_VERIFY &&
+        system_fixture.status.verify_trigger == VERIFY_SOURCE_LIDAR;
+}
+
+static bool TestLidarChangeTriggersVerification(void)
+{
+    CHECK(TriggerLidarVerification());
+    CHECK(system_fixture.scan.paused && system_fixture.event_lidar_angle == 900U);
+    VerificationWindow(&system_fixture, false, 300U, 0);
+    CHECK(system_fixture.status.classification == OBJECT_SEARCH_LIDAR);
+    CHECK(system_fixture.status.state == SYSTEM_ACQUIRE && !system_fixture.status.target_valid);
+    CHECK(system_fixture.search.min_angle == 820U && system_fixture.search.max_angle == 980U);
+    BackgroundPoint point;
+    CHECK(BackgroundMap_Get(&system_fixture.background, 900U, &point));
+    CHECK(point.distance_cm == 600U);
+    return true;
+}
+
+static bool RadarSectorScenario(bool lidar_observes_known_wall)
+{
+    MotionHistory history = {0};
+    SystemFsm_Init(&system_fixture, 0U);
+    ConfirmFlatBackground(&system_fixture, 600U);
+    uint32_t detected = 0U;
+    for (uint32_t now = 0U; now <= 5900U; now += CONTROL_PERIOD_MS) {
+        SystemInputs input = AssociatedFrame(&history, now, 600U, 30);
+        input.radar.distance_cm = 300U;
+        input.radar.has_sample = now >= 5700U;
+        input.radar.received_ms = now - now % 100U;
+        uint16_t tilt;
+        input.radar.orientation_valid = MotionHistory_Get(&history,
+            input.radar.received_ms - RADAR_TRANSPORT_DELAY_MS - SERVO_LAG_MS - CONTROL_PERIOD_MS,
+            &input.radar.angle_tenths, &tilt);
+        if (!lidar_observes_known_wall) input.lidar.has_sample = false;
+        SystemFsm_Update(&system_fixture, &input, now);
+        MotionHistory_Record(&history, now, system_fixture.status.pan_tenths,
+                              system_fixture.status.tilt_tenths);
+        if (system_fixture.status.state == SYSTEM_VERIFY) { detected = now; break; }
+    }
+    CHECK(detected != 0U && system_fixture.scan.paused);
+    uint16_t frozen = system_fixture.status.pan_tenths;
+    uint16_t radar_angle = system_fixture.radar_sector_angle;
+    CHECK(Difference(radar_angle, 400U) <= 5U); /* Coarse view near40 degrees. */
+    CHECK(!system_fixture.target.has_sample);
+    for (uint32_t elapsed = CONTROL_PERIOD_MS;
+         elapsed <= SERVO_SETTLE_MS + VERIFY_DURATION_MS; elapsed += CONTROL_PERIOD_MS) {
+        uint32_t now = detected + elapsed;
+        SystemInputs input = AssociatedFrame(&history, now, 600U, 30);
+        input.radar.distance_cm = 300U;
+        input.radar.received_ms = detected + elapsed - elapsed % 100U;
+        if (!lidar_observes_known_wall) input.lidar.has_sample = false;
+        SystemFsm_Update(&system_fixture, &input, now);
+        MotionHistory_Record(&history, now, system_fixture.status.pan_tenths,
+                              system_fixture.status.tilt_tenths);
+        CHECK(system_fixture.status.pan_tenths == frozen);
+        if (elapsed < SERVO_SETTLE_MS) CHECK(system_fixture.verification.radar_hits == 0U);
+        if (elapsed < SERVO_SETTLE_MS + VERIFY_DURATION_MS)
+            CHECK(system_fixture.status.state == SYSTEM_VERIFY);
+    }
+    CHECK(system_fixture.status.state == SYSTEM_ACQUIRE);
+    CHECK(system_fixture.status.classification == OBJECT_SEARCH_RADAR);
+    CHECK(system_fixture.status.verify_trigger == VERIFY_SOURCE_RADAR && !system_fixture.target.has_sample);
+    CHECK(system_fixture.search.min_angle == 0U);
+    CHECK(system_fixture.search.max_angle == radar_angle + RADAR_SECTOR_HALF_TENTHS);
+    CHECK(Difference(system_fixture.search.max_angle, 900U) <= 5U);
+
+    /* A target at80 degrees is generated only when that direction is actually
+     * reached in command history. The search must discover it, not assume its
+     * bearing from the radar. The first cluster remains an unconfirmed candidate.
+     */
+    uint32_t search_start = detected + SERVO_SETTLE_MS + VERIFY_DURATION_MS;
+    bool found = false;
+    for (uint32_t elapsed = CONTROL_PERIOD_MS; elapsed <= 4000U; elapsed += CONTROL_PERIOD_MS) {
+        uint32_t now = search_start + elapsed;
+        SystemInputs input = AssociatedFrame(&history, now, 600U, 30);
+        input.radar.distance_cm = 300U;
+        if (input.lidar.orientation_valid && input.lidar.angle_tenths >= 780U &&
+            input.lidar.angle_tenths <= 820U) input.lidar.distance_cm = 300U;
+        uint16_t previous = system_fixture.status.pan_tenths;
+        SystemFsm_Update(&system_fixture, &input, now);
+        MotionHistory_Record(&history, now, system_fixture.status.pan_tenths,
+                              system_fixture.status.tilt_tenths);
+        CHECK(Difference(system_fixture.status.pan_tenths, previous) <=
+              PAN_MAX_SPEED_TENTHS_S * CONTROL_PERIOD_MS / 1000U);
+        if (system_fixture.target.has_sample) {
+            CHECK(Difference(system_fixture.target.angle_tenths, 800U) <= 20U);
+            CHECK(system_fixture.target.confirmations == 1U && !system_fixture.status.target_valid);
+            found = true; break;
+        }
+    }
+    CHECK(found);
+    return true;
+}
+
+static bool TestRadarSectorAndActualLidarSearch(void)
+{
+    CHECK(RadarSectorScenario(false));
+    CHECK(RadarSectorScenario(true));
+    return true;
+}
+
+static bool TestLidarRepeatSuppression(void)
+{
+    CHECK(TriggerLidarVerification());
+    const uint32_t detected = system_fixture.entered_ms;
+    const uint16_t angle = system_fixture.event_lidar_angle;
+    for (uint32_t elapsed = SERVO_SETTLE_MS; elapsed <= SERVO_SETTLE_MS + VERIFY_DURATION_MS;
+         elapsed += CONTROL_PERIOD_MS) {
+        SystemInputs input = Frame(detected + elapsed, system_fixture.frozen_angle, 600U, 0U, 0);
+        input.radar.has_sample = false;
+        SystemFsm_Update(&system_fixture, &input, detected + elapsed);
+    }
+    CHECK(system_fixture.status.state == SYSTEM_SCAN);
+    CHECK(system_fixture.status.classification == OBJECT_NO_CONFIRM);
+    CHECK(system_fixture.suppression_active);
+    const uint32_t long_enough = SERVO_SETTLE_MS + EVENT_COOLDOWN_MS + 2U * CONTROL_PERIOD_MS;
+    for (uint32_t elapsed = CONTROL_PERIOD_MS; elapsed <= long_enough; elapsed += CONTROL_PERIOD_MS) {
+        uint32_t now = system_fixture.suppression_ms + elapsed;
+        SystemInputs input = Frame(now, angle, 300U, 0U, 0);
+        input.radar.has_sample = false;
+        SystemFsm_Update(&system_fixture, &input, now);
+        CHECK(system_fixture.status.state == SYSTEM_SCAN);
+    }
+    CHECK(!system_fixture.cooldown_active && system_fixture.suppression_active);
+    return true;
+}
+
+static SensorParseResult_t C4001FeedLine(C4001_Parser_t *parser,
+                                        C4001_Measurement_t *measurement, const char *line)
+{
+    SensorParseResult_t result = SENSOR_PARSE_NONE;
+    for (size_t byte = 0U; line[byte] != '\0'; ++byte)
+        result = C4001_ParserFeed(parser, (uint8_t)line[byte], measurement);
+    return result;
+}
+
+static bool TestC4001Protocol(void)
+{
+    C4001_Parser_t parser = {0};
+    C4001_Measurement_t measurement = {0};
+    CHECK(C4001FeedLine(&parser, &measurement,
+        "$DFDMD,1,1,3.015,-0.085,123,0,0*\r\n") == SENSOR_PARSE_FRAME);
+    CHECK(measurement.mode == C4001_MODE_DISTANCE_SPEED && measurement.target_detected == 1U);
+    CHECK(measurement.distance_valid && measurement.distance_cm == 302U);
+    CHECK(measurement.speed_valid && measurement.speed_cms == -9 && measurement.energy == 123U);
+    CHECK(C4001FeedLine(&parser, &measurement,
+        "$DFDMD,1,1,4.00,0.18,321,0,0*\n") == SENSOR_PARSE_FRAME);
+    CHECK(measurement.distance_cm == 400U && measurement.speed_cms == 18);
+    CHECK(C4001FeedLine(&parser, &measurement, "$DFHPD,1,0,0,0*\r\n") == SENSOR_PARSE_FRAME);
+    CHECK(measurement.mode == C4001_MODE_PRESENCE && measurement.target_detected == 1U);
+    CHECK(!measurement.distance_valid && !measurement.speed_valid);
+    CHECK(measurement.distance_cm == 0U && measurement.speed_cms == 0);
+    CHECK(C4001FeedLine(&parser, &measurement,
+        "$DFDMD,0,0,0,0,0,0,0*\n") == SENSOR_PARSE_FRAME);
+    CHECK(measurement.target_detected == 0U && !measurement.distance_valid && !measurement.speed_valid);
+    CHECK(C4001FeedLine(&parser, &measurement,
+        "$DFDMD,1,1,3.00,0.10,123,0,0\r\n") == SENSOR_PARSE_ERROR);
+    CHECK(C4001FeedLine(&parser, &measurement,
+        "$DFDMD,1,1,26.00,0.10,123,0,0*\n") == SENSOR_PARSE_ERROR);
+    CHECK(C4001FeedLine(&parser, &measurement,
+        "$DFDMD,1,1,3.00,nan,123,0,0*\n") == SENSOR_PARSE_ERROR);
+    (void)C4001FeedLine(&parser, &measurement, "$DFDMD,1,interrupted");
+    CHECK(C4001FeedLine(&parser, &measurement,
+        "$DFDMD,1,1,3.00,-0.25,123,0,0*\n") == SENSOR_PARSE_FRAME);
+    CHECK(measurement.distance_cm == 300U && measurement.speed_cms == -25);
+    C4001_ParserReset(&parser);
+    (void)C4001_ParserFeed(&parser, '$', &measurement);
+    uint8_t errors = 0U;
+    for (size_t byte = 0U; byte < C4001_LINE_CAPACITY; ++byte)
+        if (C4001_ParserFeed(&parser, 'x', &measurement) == SENSOR_PARSE_ERROR) errors++;
+    CHECK(errors == 1U);
+    CHECK(C4001FeedLine(&parser, &measurement, "$DFHPD,0,0,0,0*\n") == SENSOR_PARSE_FRAME);
+    CHECK(measurement.target_detected == 0U && !measurement.distance_valid && !measurement.speed_valid);
+    return true;
+}
+
+#include "background_cases.h"
+#include "kalman_cases.h"
+
 int main(void)
 {
     static const struct { const char *name; bool (*run)(void); } tests[] = {
         {"1 scan 8s / 8s", TestScan},
         {"2 static pot", TestStaticPot},
-        {"3 approaching person", TestApproachingPerson},
-        {"4 transverse / ambiguous motion", TestTransverseMotion},
+        {"3 sustained radial motion starts acquire", TestApproachingPerson},
+        {"4 radar motion alone does not confirm a bearing", TestTransverseMotion},
         {"5 stale / invalid data", TestDataLoss},
         {"6 scan pause and resume", TestPauseResume},
         {"7 target lost and fallback", TestTargetLost},
         {"8 radar target plus static pot", TestTwoObjects},
-        {"background invariants", TestBackgroundInvariants},
         {"tracker confirmation and identity", TestTrackerInvariants},
         {"verification timestamp deduplication", TestVerificationInvariants},
         {"millisecond wraparound", TestWraparound},
@@ -600,13 +823,37 @@ int main(void)
         {"verification stale final samples", TestVerificationStaleTail},
         {"LOST reacquisition needs confirmed consistent passes", TestLostReacquisition},
         {"LOST rejects an unrelated distance cluster", TestLostRejectsUnrelatedCluster},
+        {"invalid orientation excluded from mapping and detection", TestInvalidOrientationExcluded},
+        {"confirmed LiDAR change triggers verification", TestLidarChangeTriggersVerification},
+        {"radar40 sector search discovers LiDAR80 candidate", TestRadarSectorAndActualLidarSearch},
+        {"LiDAR-only reliable movement with radar absent", TestLidarRepeatSuppression},
+        {"C4001 presence signed speed and corrupt lines", TestC4001Protocol},
+        {"TestTwoPassMappingModule", TestTwoPassMappingModule},
+        {"TestTwoPassMappingRejectsBadEvidence", TestTwoPassMappingRejectsBadEvidence},
+        {"TestFrozenBackgroundAndRemapReset", TestFrozenBackgroundAndRemapReset},
+        {"TestMappingFsmTwoSweeps", TestMappingFsmTwoSweeps},
+        {"TestMappingFsmContamination", TestMappingFsmContamination},
+        {"TestMappingDelayedReversal", TestMappingDelayedReversal},
+        {"TestMappingManualRemap", TestMappingManualRemap},
+        {"TestKalmanInitialization", TestKalmanInitialization},
+        {"TestKalmanConstantVelocity", TestKalmanConstantVelocity},
+        {"TestKalmanCorrection", TestKalmanCorrection},
+        {"TestKalmanNoiseReduction", TestKalmanNoiseReduction},
+        {"TestKalmanOutlierTransaction", TestKalmanOutlierTransaction},
+        {"TestKalmanDuplicateObservations", TestKalmanDuplicateObservations},
+        {"TestKalmanMissingObservation", TestKalmanMissingObservation},
+        {"TestKalmanBoundedHorizon", TestKalmanBoundedHorizon},
+        {"TestKalmanReacquisition", TestKalmanReacquisition},
+        {"TestKalmanEndpoints", TestKalmanEndpoints},
+        {"TestKalmanLongRunCovariance", TestKalmanLongRunCovariance},
     };
+    _Static_assert(sizeof(tests) / sizeof(tests[0]) <= 64U, "Test failure bitmap is too small");
     for (size_t index = 0U; index < sizeof(tests) / sizeof(tests[0]); ++index) {
         test_cases++;
         if (!tests[index].run()) {
             test_failure_name = tests[index].name;
             test_failures++;
-            test_failure_bitmap |= (uint32_t)1U << index;
+            test_failure_bitmap |= UINT64_C(1) << index;
         }
     }
     return (int)test_failures;

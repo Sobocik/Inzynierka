@@ -88,6 +88,17 @@ bool PanServo_WritePulseUs(TIM_HandleTypeDef *timer, uint16_t pulse_us)
     return true;
 }
 
+void PanTilt_Stop(TIM_HandleTypeDef *timer)
+{
+    if (timer == NULL || timer->Instance != TIM4) {
+        return;
+    }
+#if TILT_ENABLE
+    (void)HAL_TIM_PWM_Stop(timer, TIM_CHANNEL_2);
+#endif
+    (void)HAL_TIM_PWM_Stop(timer, TIM_CHANNEL_1);
+}
+
 bool TiltServo_WritePulseUs(TIM_HandleTypeDef *timer, uint16_t pulse_us)
 {
 #if TILT_ENABLE

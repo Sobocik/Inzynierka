@@ -19,12 +19,12 @@ out = root / 'build' / 'logic_tests'
 out.mkdir(parents=True, exist_ok=True)
 elf = out / 'logic.elf'
 sources = ['scan_motion', 'motion_history', 'background_map', 'object_detection',
-           'target_tracking', 'system_fsm', 'sensor_protocol']
+           'target_tracking', 'kalman_filter', 'system_fsm', 'sensor_protocol']
 subprocess.run([args.gcc, '-std=c11', '-mcpu=cortex-m4', '-mthumb',
     '-mfloat-abi=soft', '-O2', '-g', '-Wall', '-Wextra', '-Wshadow', '-Werror',
     '-ICore/Inc', 'tests/test_system.c',
     *['Core/Src/' + s + '.c' for s in sources], '-nostartfiles',
-    '--specs=nosys.specs', '-Ttests/logic.ld', '-Wl,--gc-sections',
+    '--specs=nano.specs', '--specs=nosys.specs', '-Ttests/logic.ld', '-Wl,--gc-sections', '-lm',
     '-o', str(elf)], cwd=root, check=True)
 blob = elf.read_bytes()
 entry, phoff = struct.unpack_from('<II', blob, 24)
@@ -51,6 +51,10 @@ for line in subprocess.check_output([nm, '-n', str(elf)], text=True).splitlines(
 def word(name):
     return struct.unpack('<I', cpu.mem_read(symbols[name], 4))[0]
 cases, failed = word('test_cases'), word('test_failures')
+bitmap = struct.unpack('<Q', cpu.mem_read(symbols['test_failure_bitmap'], 8))[0]
 print(f'ARM logic tests: {cases-failed}/{cases} passed; failures={failed}; '
-      f'last_line={word("test_failure_line")}; bitmap=0x{word("test_failure_bitmap"):08x}')
+      f'last_line={word("test_failure_line")}; bitmap=0x{bitmap:016x}')
+if failed:
+    name = bytes(cpu.mem_read(word('test_failure_name'), 96)).split(b'\0', 1)[0].decode('ascii')
+    print(f'Last failed case: {name}')
 sys.exit(1 if failed or cpu.reg_read(UC_ARM_REG_R0) else 0)

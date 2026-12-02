@@ -3,10 +3,12 @@
 #include <string.h>
 
 _Static_assert(BACKGROUND_BINS == 181U, "Background expects 1-degree PAN bins");
-_Static_assert(BACKGROUND_CONFIRM_PASSES > 1U && BACKGROUND_CONFIRM_PASSES <= UINT8_MAX,
-               "Background must require several independent observations");
+_Static_assert(BACKGROUND_CONFIRM_PASSES == 2U,
+               "Background initialization consists of exactly two scan legs");
 _Static_assert(BACKGROUND_STABLE_TOLERANCE_CM <= BACKGROUND_THRESHOLD_CM,
                "Background stability tolerance must not exceed change threshold");
+_Static_assert(BACKGROUND_READY_MIN_BINS > 0U && BACKGROUND_READY_MIN_BINS <= BACKGROUND_BINS,
+               "Background readiness requires a feasible confirmed sector");
 
 static uint16_t Difference(uint16_t a, uint16_t b)
 {
@@ -18,105 +20,106 @@ static uint16_t Bin(uint16_t angle_tenths)
     return (uint16_t)((angle_tenths + 5U) / 10U);
 }
 
+static bool Usable(const BackgroundPass *pass)
+{
+    return pass->samples != 0U && !pass->excluded &&
+        (uint32_t)(pass->maximum_cm - pass->minimum_cm) <= BACKGROUND_STABLE_TOLERANCE_CM;
+}
+
+static uint8_t Confidence(const BackgroundPoint *point)
+{
+    bool first = Usable(&point->passes[0]);
+    bool second = Usable(&point->passes[1]);
+    if (first && second) {
+        return Difference(point->passes[0].representative_cm,
+                          point->passes[1].representative_cm) <=
+               BACKGROUND_STABLE_TOLERANCE_CM ? 2U : 0U;
+    }
+    return first || second ? 1U : 0U;
+}
+
+static void PreliminaryProfile(BackgroundPoint *point)
+{
+    point->confidence = Confidence(point);
+    point->distance_cm = 0U;
+    for (uint32_t leg = 0U; leg < BACKGROUND_CONFIRM_PASSES; ++leg) {
+        if (Usable(&point->passes[leg])) {
+            point->distance_cm = point->passes[leg].representative_cm;
+            break;
+        }
+    }
+}
+
 void BackgroundMap_Init(BackgroundMap_t *map)
 {
-    if (map != NULL) {
-        memset(map, 0, sizeof(*map));
-    }
+    if (map != NULL) memset(map, 0, sizeof(*map));
 }
 
-/* Count each pass at most once, including a pass containing contradictory
- * samples. The first sample of a pass is used to avoid promoting a moving
- * foreground by repeatedly revisiting a bin within the same pass.
- */
-static bool Candidate(BackgroundPoint *point, uint16_t distance_cm, uint32_t pass_id)
+void BackgroundMap_Exclude(BackgroundMap_t *map, uint16_t angle_tenths, uint32_t pass_id)
 {
-    if (point->candidate_confidence != 0U && point->candidate_pass_id == pass_id) {
-        return false;
-    }
-    if (point->candidate_confidence == 0U ||
-        Difference(point->candidate_cm, distance_cm) > BACKGROUND_STABLE_TOLERANCE_CM) {
-        point->candidate_cm = distance_cm;
-        point->candidate_confidence = 1U;
-    } else {
-        if (point->candidate_confidence < UINT8_MAX) {
-            point->candidate_confidence++;
-        }
-        point->candidate_cm = (uint16_t)(((uint32_t)point->candidate_cm + distance_cm) / 2U);
-    }
-    point->candidate_pass_id = pass_id;
-    return point->candidate_confidence >= BACKGROUND_CONFIRM_PASSES;
-}
-
-static void Reinforce(BackgroundPoint *point, uint16_t distance_cm, uint32_t pass_id)
-{
-    if (point->last_pass_id == pass_id) {
-        return;
-    }
-    point->last_pass_id = pass_id;
-    if (point->confidence < UINT8_MAX) {
-        point->confidence++;
-    }
-    /* Never drift the confirmed range toward a foreground or a depth edge. */
-    if (Difference(point->distance_cm, distance_cm) <= BACKGROUND_STABLE_TOLERANCE_CM) {
-        point->distance_cm = (uint16_t)(((uint32_t)point->distance_cm * 3U + distance_cm) / 4U);
-    }
-    point->candidate_confidence = 0U;
+    if (map == NULL || map->frozen || angle_tenths > 1800U ||
+        pass_id < 1U || pass_id > BACKGROUND_CONFIRM_PASSES) return;
+    BackgroundPoint *point = &map->points[Bin(angle_tenths)];
+    point->passes[pass_id - 1U].excluded = true;
+    PreliminaryProfile(point);
 }
 
 void BackgroundMap_Observe(BackgroundMap_t *map, uint16_t angle_tenths,
                            uint16_t distance_cm, uint32_t pass_id,
                            bool allow_learning)
 {
-    if (map == NULL || !allow_learning || angle_tenths > 1800U ||
-        distance_cm < TFMINI_MIN_DISTANCE_CM || distance_cm > TFMINI_MAX_DISTANCE_CM) {
+    if (map == NULL || map->frozen || !allow_learning || angle_tenths > 1800U ||
+        pass_id < 1U || pass_id > BACKGROUND_CONFIRM_PASSES) return;
+    if (distance_cm < TFMINI_MIN_DISTANCE_CM || distance_cm > TFMINI_MAX_DISTANCE_CM) {
+        BackgroundMap_Exclude(map, angle_tenths, pass_id);
         return;
     }
     BackgroundPoint *point = &map->points[Bin(angle_tenths)];
-    if (point->valid) {
-        if (Difference(point->distance_cm, distance_cm) < BACKGROUND_THRESHOLD_CM) {
-            Reinforce(point, distance_cm, pass_id);
-        }
-        return;
+    BackgroundPass *pass = &point->passes[pass_id - 1U];
+    if (pass->samples == 0U) {
+        pass->minimum_cm = distance_cm;
+        pass->maximum_cm = distance_cm;
+    } else {
+        if (distance_cm < pass->minimum_cm) pass->minimum_cm = distance_cm;
+        if (distance_cm > pass->maximum_cm) pass->maximum_cm = distance_cm;
     }
-    if (Candidate(point, distance_cm, pass_id)) {
-        point->distance_cm = point->candidate_cm;
-        point->confidence = point->candidate_confidence;
-        point->last_pass_id = pass_id;
-        point->candidate_confidence = 0U;
-        point->valid = true;
-        map->confirmed_count++;
-    }
+    if (pass->samples < UINT16_MAX) pass->samples++;
+    /* Midpoint of bounded min/max is a simple representative of each leg.
+     * Every sample contributes to consistency, never to extra confidence.
+     */
+    pass->representative_cm = (uint16_t)(((uint32_t)pass->minimum_cm +
+                                           pass->maximum_cm + 1U) / 2U);
+    /* A preliminary profile is available for diagnostics, but valid stays
+     * false throughout mapping. Detection must only use Get()==true.
+     */
+    PreliminaryProfile(point);
 }
 
-void BackgroundMap_RecordStatic(BackgroundMap_t *map, uint16_t angle_tenths,
-                                uint16_t distance_cm, uint32_t pass_id)
+void BackgroundMap_Freeze(BackgroundMap_t *map)
 {
-    if (map == NULL || angle_tenths > 1800U ||
-        distance_cm < TFMINI_MIN_DISTANCE_CM || distance_cm > TFMINI_MAX_DISTANCE_CM) {
-        return;
+    if (map == NULL || map->frozen) return;
+    map->confirmed_count = 0U;
+    for (uint32_t bin = 0U; bin < BACKGROUND_BINS; ++bin) {
+        BackgroundPoint *point = &map->points[bin];
+        point->confidence = Confidence(point);
+        point->valid = point->confidence == BACKGROUND_CONFIRM_PASSES;
+        if (point->valid) {
+            point->distance_cm = (uint16_t)(((uint32_t)point->passes[0].representative_cm +
+                point->passes[1].representative_cm + 1U) / 2U);
+            map->confirmed_count++;
+        } else {
+            point->distance_cm = 0U;
+        }
     }
-    BackgroundPoint *point = &map->points[Bin(angle_tenths)];
-    if (!point->valid || Difference(point->distance_cm, distance_cm) < BACKGROUND_THRESHOLD_CM) {
-        BackgroundMap_Observe(map, angle_tenths, distance_cm, pass_id, true);
-        return;
-    }
-    if (Candidate(point, distance_cm, pass_id)) {
-        point->distance_cm = point->candidate_cm;
-        point->confidence = point->candidate_confidence;
-        point->last_pass_id = pass_id;
-        point->candidate_confidence = 0U;
-    }
+    map->frozen = true;
 }
 
 bool BackgroundMap_Get(const BackgroundMap_t *map, uint16_t angle_tenths,
                         BackgroundPoint *point)
 {
-    if (map == NULL || angle_tenths > 1800U || point == NULL) {
-        return false;
-    }
+    if (map == NULL || angle_tenths > 1800U || point == NULL) return false;
     *point = map->points[Bin(angle_tenths)];
-    return point->valid;
+    return map->frozen && point->valid;
 }
 
 bool BackgroundMap_IsChange(const BackgroundMap_t *map, uint16_t angle_tenths,
@@ -132,9 +135,8 @@ bool BackgroundMap_IsChange(const BackgroundMap_t *map, uint16_t angle_tenths,
     const uint32_t radius = (ANGLE_UNCERTAINTY_TENTHS + 9U) / 10U;
     uint32_t first = bin > radius ? bin - radius : 0U;
     uint32_t last = bin + radius < BACKGROUND_BINS ? bin + radius : BACKGROUND_BINS - 1U;
-    /* Moving servos have command/measurement angular uncertainty. A nearby
-     * background depth edge matching the sample explains the difference;
-     * missing neighboring bins are insufficient evidence of a new object.
+    /* A nearby static depth edge may explain a difference while the servo is
+     * moving. Missing neighbors also mean insufficient angular evidence.
      */
     for (uint32_t i = first; i <= last; ++i) {
         if (!map->points[i].valid ||
@@ -148,4 +150,19 @@ bool BackgroundMap_IsChange(const BackgroundMap_t *map, uint16_t angle_tenths,
 uint16_t BackgroundMap_ConfirmedCount(const BackgroundMap_t *map)
 {
     return map != NULL ? map->confirmed_count : 0U;
+}
+
+bool BackgroundMap_IsReady(const BackgroundMap_t *map)
+{
+    if (map == NULL || !map->frozen) return false;
+    const uint32_t uncertainty_bins = 2U * ((ANGLE_UNCERTAINTY_TENTHS + 9U) / 10U) + 1U;
+    const uint32_t needed = uncertainty_bins > BACKGROUND_READY_MIN_BINS ?
+                            uncertainty_bins : BACKGROUND_READY_MIN_BINS;
+    if (map->confirmed_count < needed) return false;
+    uint32_t run = 0U;
+    for (uint32_t bin = 0U; bin < BACKGROUND_BINS; ++bin) {
+        run = map->points[bin].valid ? run + 1U : 0U;
+        if (run >= needed) return true;
+    }
+    return false;
 }
