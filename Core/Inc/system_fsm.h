@@ -51,7 +51,8 @@ typedef struct {
     uint32_t last_update_ms, entered_ms, cooldown_ms, map_started_ms, suppression_ms;
     uint32_t last_lidar_ms, last_radar_ms, slew_fraction, arrived_ms;
     uint16_t frozen_angle, saved_scan_angle, candidate_origin_angle, candidate_origin_distance;
-    uint16_t radar_sector_angle, last_change_angle, event_lidar_angle, event_lidar_distance;
+    uint16_t radar_sector_angle, last_change_angle, last_change_distance;
+    uint16_t event_lidar_angle, event_lidar_distance;
     uint16_t suppressed_angle, suppressed_distance;
     uint8_t radar_motion_count, changed_count, lost_stage;
     bool have_lidar, have_radar, cooldown_active, resume_pending, arrived, candidate_moved;

@@ -84,7 +84,7 @@ static bool TestTwoPassMappingRejectsBadEvidence(void)
         CHECK(!BackgroundMap_Get(&map_fixture, angle, &point));
     CHECK(map_fixture.points[60].passes[1].excluded);
     CHECK(map_fixture.points[70].passes[0].excluded);
-    CHECK(map_fixture.points[80].passes[1].excluded);
+    CHECK(map_fixture.points[80].passes[1].empty_samples == 1U && !map_fixture.points[80].open);
     CHECK(map_fixture.points[90].passes[0].samples == 0U);
     return true;
 }
@@ -184,7 +184,9 @@ static bool TestMappingFsmContamination(void)
         CHECK(BackgroundMap_ConfirmedCount(&system_fixture.background) == 0U);
         CHECK(!system_fixture.status.background_ready && !system_fixture.status.target_valid);
         if (mode == 0U) CHECK(point.passes[0].excluded || point.passes[1].excluded);
-        if (mode == 1U) CHECK(point.passes[0].excluded);
+        /* No return in one leg, a wall in the other: neither surface nor open. */
+        if (mode == 1U) CHECK(point.passes[0].empty_samples > 0U && !point.passes[0].excluded &&
+                              !point.open);
         if (mode >= 2U) CHECK(point.passes[0].samples == 0U);
     }
     return true;
@@ -252,6 +254,141 @@ static bool TestMappingManualRemap(void)
     CHECK(system_fixture.background.frozen && system_fixture.status.map_phase == MAP_FROZEN);
     CHECK(BackgroundMap_Get(&system_fixture.background, 900U, &point) && point.distance_cm == 600U);
     CHECK(system_fixture.status.background_ready);
+    return true;
+}
+
+/* A direction with no LiDAR return in both legs (e.g. nothing within 12 m)
+ * is mapped as open space; a later in-range return there is a change. */
+static bool TestOpenSpaceMapping(void)
+{
+    BackgroundMap_Init(&map_fixture);
+    for (uint32_t pass = 1U; pass <= 2U; ++pass) {
+        for (uint16_t angle = 800U; angle <= 1000U; angle += 10U)
+            BackgroundMap_ObserveEmpty(&map_fixture, angle, pass);
+        for (uint16_t angle = 1010U; angle <= 1100U; angle += 10U)
+            BackgroundMap_Observe(&map_fixture, angle, 500U, pass, true);
+    }
+    BackgroundMap_Observe(&map_fixture, 700U, 1300U, 1U, true); /* Out of range. */
+    BackgroundMap_Observe(&map_fixture, 700U, 0U, 2U, true);
+    BackgroundMap_ObserveEmpty(&map_fixture, 600U, 1U);
+    BackgroundMap_ObserveEmpty(&map_fixture, 600U, 2U);
+    BackgroundMap_Exclude(&map_fixture, 600U, 2U);          /* Radar motion. */
+    BackgroundMap_ObserveEmpty(&map_fixture, 500U, 1U);     /* Second leg missing. */
+    BackgroundMap_ObserveEmpty(&map_fixture, 400U, 1U);
+    BackgroundMap_Observe(&map_fixture, 400U, 500U, 2U, true);
+    CHECK(!BackgroundMap_IsOpen(&map_fixture, 900U));       /* Not before Freeze. */
+    BackgroundMap_Freeze(&map_fixture);
+    CHECK(BackgroundMap_OpenCount(&map_fixture) == 22U);
+    CHECK(BackgroundMap_ConfirmedCount(&map_fixture) == 10U);
+    CHECK(BackgroundMap_IsOpen(&map_fixture, 900U) && BackgroundMap_IsOpen(&map_fixture, 700U));
+    CHECK(!BackgroundMap_IsOpen(&map_fixture, 600U) && !BackgroundMap_IsOpen(&map_fixture, 500U));
+    CHECK(!BackgroundMap_IsOpen(&map_fixture, 400U) && !BackgroundMap_IsOpen(&map_fixture, 1050U));
+    BackgroundPoint point;
+    CHECK(!BackgroundMap_Get(&map_fixture, 900U, &point) && point.open);
+    CHECK(BackgroundMap_IsReady(&map_fixture));
+    /* A person appears where nothing was before. */
+    CHECK(BackgroundMap_IsChange(&map_fixture, 900U, 400U));
+    CHECK(BackgroundMap_IsChange(&map_fixture, 900U, BACKGROUND_OPEN_MAX_CM));
+    CHECK(!BackgroundMap_IsChange(&map_fixture, 900U, BACKGROUND_OPEN_MAX_CM + 1U));
+    CHECK(!BackgroundMap_IsChange(&map_fixture, 900U, 0U));
+    /* Edge of open space next to a wall at 5 m: the wall explains 5 m only. */
+    CHECK(!BackgroundMap_IsChange(&map_fixture, 1000U, 500U));
+    CHECK(BackgroundMap_IsChange(&map_fixture, 1000U, 300U));
+    CHECK(BackgroundMap_IsChange(&map_fixture, 1020U, 300U));
+    /* Next to unknown bins (radar-contaminated, one leg, mixed) no decision. */
+    CHECK(!BackgroundMap_IsChange(&map_fixture, 800U, 300U));
+    CHECK(!BackgroundMap_IsChange(&map_fixture, 600U, 300U));
+    BackgroundMap_Init(&map_fixture);
+    CHECK(BackgroundMap_OpenCount(&map_fixture) == 0U && !BackgroundMap_IsOpen(&map_fixture, 900U));
+    return true;
+}
+
+/* Real mapping sweeps with no LiDAR return anywhere: the whole range is
+ * open space, the map is usable and nothing is invented as a surface. */
+static bool TestMappingFsmOpenSpace(void)
+{
+    MotionHistory history = {0};
+    SystemFsm_Init(&system_fixture, 0U);
+    for (uint32_t now = 0U; now <= 20000U; now += CONTROL_PERIOD_MS) {
+        SystemInputs input = BackgroundAssociatedFrame(&history, now, 0U, 0);
+        input.lidar.valid = false;
+        SystemFsm_Update(&system_fixture, &input, now);
+        MotionHistory_Record(&history, now, system_fixture.status.pan_tenths,
+                             system_fixture.status.tilt_tenths);
+        CHECK(system_fixture.status.state == SYSTEM_SCAN);
+    }
+    CHECK(system_fixture.status.map_phase == MAP_FROZEN);
+    CHECK(BackgroundMap_ConfirmedCount(&system_fixture.background) == 0U);
+    CHECK(BackgroundMap_OpenCount(&system_fixture.background) > 150U);
+    CHECK(system_fixture.status.background_ready);
+    CHECK(BackgroundMap_IsOpen(&system_fixture.background, 900U));
+    return true;
+}
+
+static void OpenBackgroundScan(void)
+{
+    SystemFsm_Init(&system_fixture, 0U);
+    BackgroundMap_Init(&system_fixture.background);
+    for (uint32_t pass = 1U; pass <= BACKGROUND_CONFIRM_PASSES; ++pass)
+        for (uint16_t angle = 0U; angle <= 1800U; angle += 10U)
+            BackgroundMap_ObserveEmpty(&system_fixture.background, angle, pass);
+    BackgroundMap_Freeze(&system_fixture.background);
+    system_fixture.status.map_phase = MAP_FROZEN;
+    for (uint32_t now = 0U; now <= 8000U; now += CONTROL_PERIOD_MS) {
+        SystemInputs empty = {0};
+        SystemFsm_Update(&system_fixture, &empty, now);
+    }
+}
+
+static SystemInputs LidarOnlyFrame(uint32_t now, uint16_t angle, uint16_t distance)
+{
+    SystemInputs input = Frame(now, angle, distance, 0U, 0);
+    input.radar.has_sample = false;
+    if (distance == 0U) input.lidar.valid = false;
+    return input;
+}
+
+/* A person in a direction that was empty during mapping starts VERIFY and
+ * then a LiDAR search, but only after a coherent run of returns. */
+static bool TestOpenSpaceDetection(void)
+{
+    OpenBackgroundScan();
+    uint32_t now = 8000U;
+    for (uint32_t frame = 1U; frame < EVENT_OPEN_CONFIRM_SAMPLES; ++frame) {
+        now += CONTROL_PERIOD_MS;
+        SystemInputs input = LidarOnlyFrame(now, 900U, 400U);
+        SystemFsm_Update(&system_fixture, &input, now);
+        CHECK(system_fixture.status.state == SYSTEM_SCAN);
+    }
+    now += CONTROL_PERIOD_MS;
+    SystemInputs input = LidarOnlyFrame(now, 900U, 405U);
+    SystemFsm_Update(&system_fixture, &input, now);
+    CHECK(system_fixture.status.state == SYSTEM_VERIFY);
+    CHECK(system_fixture.status.verify_trigger == VERIFY_SOURCE_LIDAR);
+    CHECK(system_fixture.event_lidar_angle == 900U && system_fixture.event_lidar_distance == 405U);
+    VerificationWindow(&system_fixture, false, 300U, 0);
+    CHECK(system_fixture.status.classification == OBJECT_SEARCH_LIDAR);
+    CHECK(system_fixture.status.state == SYSTEM_ACQUIRE);
+    return true;
+}
+
+/* Single spurious returns, incoherent ranges and returns beyond
+ * BACKGROUND_OPEN_MAX_CM in empty space must not start an event. */
+static bool TestOpenSpaceRejectsNoise(void)
+{
+    static const uint16_t pattern[] = {400U, 0U, 650U, 0U, 0U, 300U, 700U, 350U, 800U,
+                                       420U, 900U, 500U, 1100U, 1150U, 1100U, 1150U,
+                                       1100U, 1150U, 0U};
+    OpenBackgroundScan();
+    uint32_t now = 8000U;
+    for (uint32_t repeat = 0U; repeat < 3U; ++repeat) {
+        for (uint32_t i = 0U; i < sizeof(pattern) / sizeof(pattern[0]); ++i) {
+            now += CONTROL_PERIOD_MS;
+            SystemInputs input = LidarOnlyFrame(now, 900U, pattern[i]);
+            SystemFsm_Update(&system_fixture, &input, now);
+            CHECK(system_fixture.status.state == SYSTEM_SCAN);
+        }
+    }
     return true;
 }
 
