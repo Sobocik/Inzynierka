@@ -2,6 +2,8 @@
 #include <math.h>
 #include <string.h>
 
+_Static_assert(EVENT_OPEN_CONFIRM_SAMPLES >= EVENT_CONFIRM_SAMPLES,
+               "Open-space events must not need fewer samples than wall changes");
 static uint16_t AbsDiff(uint16_t a, uint16_t b) { return a > b ? a - b : b - a; }
 static uint16_t PulseAngle(uint16_t pulse)
 {
@@ -192,8 +194,16 @@ static void MapInitialSweeps(SystemFsm *f, const SystemInputs *in, uint32_t now,
         /* Samples delivered after the reversal still belong to their original
          * pass. Two-leg range consistency rejects moving clutter at freeze. */
         uint32_t pass = sample_offset < SCAN_HALF_CYCLE_MS ? 1U : 2U;
+<<<<<<< HEAD
         if (!lidar_ok) {
+=======
+        if (moving_radar) {
+>>>>>>> 7191aca8ee93cda80f807cbf5385601db3b8c1c3
             BackgroundMap_Exclude(&f->background, lidar->angle_tenths, pass);
+        } else if (!lidar_ok) {
+            /* Oriented and fresh, but no usable return: record empty space
+             * (e.g. nothing within 12 m) instead of discarding the bin. */
+            BackgroundMap_ObserveEmpty(&f->background, lidar->angle_tenths, pass);
         } else {
             BackgroundMap_Observe(&f->background, lidar->angle_tenths,
                                   lidar->distance_cm, pass, true);
@@ -269,6 +279,7 @@ static void Scan(SystemFsm *f, const SystemInputs *in, uint32_t now,
     if (f->suppression_active && (uint32_t)(now - f->suppression_ms) >= LIDAR_REPEAT_SUPPRESSION_MS) {
         f->suppression_active = false;
     }
+<<<<<<< HEAD
     if (new_lidar) {
         if (changed) {
             if (f->changed_count &&
@@ -279,14 +290,44 @@ static void Scan(SystemFsm *f, const SystemInputs *in, uint32_t now,
             f->last_change_angle = in->lidar.angle_tenths;
             f->event_lidar_distance = in->lidar.distance_cm;
             if (f->changed_count < EVENT_CONFIRM_SAMPLES) f->changed_count++;
+=======
+    if (changed && f->suppression_active &&
+        AbsDiff(f->suppressed_angle, in->lidar.angle_tenths) <= 2U * ANGLE_UNCERTAINTY_TENTHS &&
+        AbsDiff(f->suppressed_distance, in->lidar.distance_cm) <= VERIFY_LIDAR_COHERENCE_CM) {
+        changed = false;
+    }
+    /* A return where the map saw only empty space has no surface to compare
+     * against, so one noisy return must not start an event: require a longer
+     * run of returns at a consistent distance. */
+    bool open_change = changed &&
+        BackgroundMap_IsOpen(&f->background, in->lidar.angle_tenths);
+    if (new_lidar) {
+        if (changed) {
+            if (AbsDiff(in->lidar.angle_tenths, f->last_change_angle) >
+                EVENT_LIDAR_MAX_ANGLE_STEP_TENTHS ||
+                (open_change && f->changed_count != 0U &&
+                 AbsDiff(in->lidar.distance_cm, f->last_change_distance) >
+                 EVENT_OPEN_COHERENCE_CM)) f->changed_count = 0U;
+            f->last_change_angle = in->lidar.angle_tenths;
+            f->last_change_distance = in->lidar.distance_cm;
+            if (f->changed_count < EVENT_OPEN_CONFIRM_SAMPLES) f->changed_count++;
+>>>>>>> 7191aca8ee93cda80f807cbf5385601db3b8c1c3
         } else f->changed_count = 0U;
     }
     if (f->cooldown_active && (uint32_t)(now - f->cooldown_ms) >= EVENT_COOLDOWN_MS) {
         f->cooldown_active = false;
     }
+<<<<<<< HEAD
     bool lidar_trigger = changed && f->changed_count >= EVENT_CONFIRM_SAMPLES;
     if (!f->cooldown_active && lidar_trigger) {
         /* A mapped LiDAR foreground hit is the only object lock trigger. */
+=======
+    bool lidar_trigger = changed && f->changed_count >=
+        (open_change ? EVENT_OPEN_CONFIRM_SAMPLES : EVENT_CONFIRM_SAMPLES);
+    bool radar_trigger = moving_radar && f->radar_motion_count >= EVENT_CONFIRM_SAMPLES;
+    if (!f->cooldown_active && (lidar_trigger || radar_trigger)) {
+        /* Freeze both scan clock and output; radar is only sector evidence. */
+>>>>>>> 7191aca8ee93cda80f807cbf5385601db3b8c1c3
         ScanMotion_Pause(&f->scan, now);
         f->saved_scan_angle = f->status.pan_tenths;
         f->frozen_angle = f->status.pan_tenths;
@@ -525,7 +566,7 @@ static void Search(SystemFsm *f, const SystemInputs *in, uint32_t now,
         in->lidar.angle_tenths <= f->search.max_angle &&
         BackgroundMap_IsChange(&f->background, in->lidar.angle_tenths, in->lidar.distance_cm);
     /* No map -> no invented bearing. Only foreground changes supported by
-     * confirmed background can seed a track. Radar alone cannot supply evidence. */
+     * the frozen map (a confirmed surface or confirmed empty space) can seed a track. Radar alone cannot supply evidence. */
     if (candidate) {
         if (f->search.hits && (AbsDiff(in->lidar.distance_cm, f->search.candidate_distance) >
             VERIFY_LIDAR_COHERENCE_CM || (uint32_t)(in->lidar.received_ms -
