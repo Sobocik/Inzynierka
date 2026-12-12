@@ -58,17 +58,11 @@ typedef struct {
     uint32_t last_update_ms, entered_ms, cooldown_ms, map_started_ms, suppression_ms;
     uint32_t track_settle_until_ms;
     uint32_t last_lidar_ms, last_radar_ms, slew_fraction, arrived_ms;
-<<<<<<< HEAD
     uint16_t frozen_angle, saved_scan_angle;
     uint16_t localize_origin_tenths, localize_goal_tenths, localize_offset_tenths;
     uint16_t localize_candidate_angle_tenths, localize_candidate_distance_cm;
     uint16_t radar_sector_angle, radar_motion_distance_cm;
-    uint16_t last_change_angle, event_lidar_angle, event_lidar_distance;
-=======
-    uint16_t frozen_angle, saved_scan_angle, candidate_origin_angle, candidate_origin_distance;
-    uint16_t radar_sector_angle, last_change_angle, last_change_distance;
-    uint16_t event_lidar_angle, event_lidar_distance;
->>>>>>> 7191aca8ee93cda80f807cbf5385601db3b8c1c3
+    uint16_t last_change_angle, last_change_distance, event_lidar_angle, event_lidar_distance;
     uint16_t suppressed_angle, suppressed_distance;
     uint8_t radar_motion_count, changed_count, lost_stage, localize_hits;
     uint8_t localize_sweeps, track_missing_count;

@@ -43,9 +43,6 @@ void BackgroundMap_Init(BackgroundMap_t *map);
 void BackgroundMap_Observe(BackgroundMap_t *map, uint16_t angle_tenths,
                            uint16_t distance_cm, uint32_t pass_id,
                            bool allow_learning);
-<<<<<<< HEAD
-/* Exclude an oriented bin from confirmation when its LiDAR sample is invalid.
-=======
 /* Record an oriented LiDAR frame that returned no usable range (out of
  * range or too weak). Only a bin that saw nothing else in BOTH legs becomes
  * open; a bin mixing returns and dropouts stays unconfirmed.
@@ -53,7 +50,6 @@ void BackgroundMap_Observe(BackgroundMap_t *map, uint16_t angle_tenths,
 void BackgroundMap_ObserveEmpty(BackgroundMap_t *map, uint16_t angle_tenths, uint32_t pass_id);
 /* Exclude an oriented bin from confirmation if any known-invalid or
  * radar-contaminated evidence occurred there in either initial leg.
->>>>>>> 7191aca8ee93cda80f807cbf5385601db3b8c1c3
  * Unknown orientation must never be converted into an arbitrary bin.
  */
 void BackgroundMap_Exclude(BackgroundMap_t *map, uint16_t angle_tenths, uint32_t pass_id);
@@ -65,22 +61,17 @@ bool BackgroundMap_Get(const BackgroundMap_t *map, uint16_t angle_tenths,
                         BackgroundPoint *point);
 /* True for a frozen bin confirmed as empty space (no return in both legs). */
 bool BackgroundMap_IsOpen(const BackgroundMap_t *map, uint16_t angle_tenths);
-/* A valid in-range distance is a change when it differs from a confirmed
- * background distance, or when it appears in open space (up to
- * BACKGROUND_OPEN_MAX_CM). Every bin within the angle uncertainty must be
- * known (confirmed or open) and must not explain the distance either.
+/* A valid in-range distance is a change when it differs from the confirmed
+ * (or bilaterally interpolated) background at that bearing by at least
+ * BACKGROUND_THRESHOLD_CM, or when it appears in open space (up to
+ * BACKGROUND_OPEN_MAX_CM). Neighbouring bins are not required to agree.
  */
 bool BackgroundMap_IsChange(const BackgroundMap_t *map, uint16_t angle_tenths,
                              uint16_t distance_cm);
 uint16_t BackgroundMap_ConfirmedCount(const BackgroundMap_t *map);
-<<<<<<< HEAD
-/* Ready means all 181 angles have direct or safe bilateral background data,
- * with the configured minimum number of directly confirmed bins. */
-=======
 uint16_t BackgroundMap_OpenCount(const BackgroundMap_t *map);
-/* A usable contiguous sector of known bins (confirmed or open) is
- * sufficient; missing other bins are allowed. */
->>>>>>> 7191aca8ee93cda80f807cbf5385601db3b8c1c3
+/* Ready means every angle is known: confirmed, open, or safely interpolated
+ * from both sides, with the configured minimum number of known bins. */
 bool BackgroundMap_IsReady(const BackgroundMap_t *map);
 
 #endif

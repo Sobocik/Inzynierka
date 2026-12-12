@@ -53,10 +53,7 @@
 #define BACKGROUND_THRESHOLD_CM 30U
 #define BACKGROUND_CONFIRM_PASSES 2U
 #define BACKGROUND_STABLE_TOLERANCE_CM 15U
-<<<<<<< HEAD
 #define BACKGROUND_READY_MIN_BINS 145U
-=======
-#define BACKGROUND_READY_MIN_BINS 5U
 /* A return in a direction mapped as empty (no LiDAR return in both mapping
  * legs) is foreground only up to this range; returns near the 12 m limit are
  * too unreliable. Such events need more consecutive, distance-coherent
@@ -64,7 +61,6 @@
 #define BACKGROUND_OPEN_MAX_CM 1000U
 #define EVENT_OPEN_CONFIRM_SAMPLES 5U
 #define EVENT_OPEN_COHERENCE_CM 35U
->>>>>>> 7191aca8ee93cda80f807cbf5385601db3b8c1c3
 
 #define ACQUIRE_TIMEOUT_MS 12000U /* Kept for source compatibility with old tests. */
 #define ACQUIRE_LOCAL_RANGE_TENTHS 80U /* Legacy setting; active state is LOCALIZE. */
