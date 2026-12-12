@@ -60,11 +60,6 @@ static bool Empty(const BackgroundPass *pass)
     return pass->samples == 0U && pass->empty_samples != 0U && !pass->excluded;
 }
 
-static bool Known(const BackgroundPoint *point)
-{
-    return point->valid || point->open;
-}
-
 static uint8_t Confidence(const BackgroundPoint *point)
 {
     bool first = Usable(&point->passes[0]);
@@ -194,10 +189,16 @@ static bool Explains(const BackgroundPoint *point, uint16_t distance_cm)
 bool BackgroundMap_IsChange(const BackgroundMap_t *map, uint16_t angle_tenths,
                              uint16_t distance_cm)
 {
-<<<<<<< HEAD
+    if (map == NULL || !map->frozen || angle_tenths > 1800U ||
+        distance_cm < TFMINI_MIN_DISTANCE_CM || distance_cm > TFMINI_MAX_DISTANCE_CM) {
+        return false;
+    }
+    /* A direction mapped as empty space has no surface to compare against:
+     * any return there within BACKGROUND_OPEN_MAX_CM is new foreground. */
+    const BackgroundPoint *center = &map->points[Bin(angle_tenths)];
+    if (center->open) return !Explains(center, distance_cm);
     BackgroundPoint point;
-    if (distance_cm < TFMINI_MIN_DISTANCE_CM || distance_cm > TFMINI_MAX_DISTANCE_CM ||
-        !BackgroundAtAngle(map, angle_tenths, &point) ||
+    if (!BackgroundAtAngle(map, angle_tenths, &point) ||
         Difference(point.distance_cm, distance_cm) < BACKGROUND_THRESHOLD_CM) {
         return false;
     }
@@ -205,25 +206,6 @@ bool BackgroundMap_IsChange(const BackgroundMap_t *map, uint16_t angle_tenths,
      * The point already maps the measured bearing; requiring a full neighborhood
      * rejects people near coverage gaps and at depth edges.
      */
-=======
-    if (map == NULL || !map->frozen || angle_tenths > 1800U ||
-        distance_cm < TFMINI_MIN_DISTANCE_CM || distance_cm > TFMINI_MAX_DISTANCE_CM) {
-        return false;
-    }
-    uint32_t bin = Bin(angle_tenths);
-    const uint32_t radius = (ANGLE_UNCERTAINTY_TENTHS + 9U) / 10U;
-    uint32_t first = bin > radius ? bin - radius : 0U;
-    uint32_t last = bin + radius < BACKGROUND_BINS ? bin + radius : BACKGROUND_BINS - 1U;
-    /* A nearby static depth edge may explain a difference while the servo is
-     * moving. Unknown neighbors also mean insufficient angular evidence.
-     * Open (empty) space is known: a return there is new foreground.
-     */
-    for (uint32_t i = first; i <= last; ++i) {
-        if (!Known(&map->points[i]) || Explains(&map->points[i], distance_cm)) {
-            return false;
-        }
-    }
->>>>>>> 7191aca8ee93cda80f807cbf5385601db3b8c1c3
     return true;
 }
 
@@ -240,20 +222,10 @@ uint16_t BackgroundMap_OpenCount(const BackgroundMap_t *map)
 bool BackgroundMap_IsReady(const BackgroundMap_t *map)
 {
     if (map == NULL || !map->frozen) return false;
-<<<<<<< HEAD
     for (uint32_t bin = 0U; bin < BACKGROUND_BINS; ++bin) {
         BackgroundPoint point = {0};
-        if (!BackgroundAtAngle(map, (uint16_t)(bin * 10U), &point)) return false;
-=======
-    const uint32_t uncertainty_bins = 2U * ((ANGLE_UNCERTAINTY_TENTHS + 9U) / 10U) + 1U;
-    const uint32_t needed = uncertainty_bins > BACKGROUND_READY_MIN_BINS ?
-                            uncertainty_bins : BACKGROUND_READY_MIN_BINS;
-    if ((uint32_t)map->confirmed_count + map->open_count < needed) return false;
-    uint32_t run = 0U;
-    for (uint32_t bin = 0U; bin < BACKGROUND_BINS; ++bin) {
-        run = Known(&map->points[bin]) ? run + 1U : 0U;
-        if (run >= needed) return true;
->>>>>>> 7191aca8ee93cda80f807cbf5385601db3b8c1c3
+        if (!map->points[bin].open &&
+            !BackgroundAtAngle(map, (uint16_t)(bin * 10U), &point)) return false;
     }
-    return map->confirmed_count >= BACKGROUND_READY_MIN_BINS;
+    return (uint32_t)map->confirmed_count + map->open_count >= BACKGROUND_READY_MIN_BINS;
 }
