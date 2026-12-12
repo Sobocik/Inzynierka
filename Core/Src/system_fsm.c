@@ -12,6 +12,21 @@ static void Enter(SystemFsm *f, SystemState state, uint32_t now)
 {
     f->status.state = state; f->entered_ms = now; f->status.transitions++;
 }
+static uint16_t LimitAngle(int32_t angle)
+{
+    if (angle < 0) return 0U;
+    return angle > 1800 ? 1800U : (uint16_t)angle;
+}
+static bool TimeReached(uint32_t time, uint32_t reference)
+{
+    return (int32_t)(time - reference) >= 0;
+}
+static uint32_t ServoTravelMs(uint16_t from, uint16_t to)
+{
+    uint32_t distance = AbsDiff(from, to);
+    return (distance * 1000U + PAN_MAX_SPEED_TENTHS_S - 1U) /
+           PAN_MAX_SPEED_TENTHS_S;
+}
 static void SearchInit(SystemFsm *f, uint16_t center, uint16_t half_range)
 {
     uint32_t pass = f->search.pass_id + 1U;
@@ -19,26 +34,60 @@ static void SearchInit(SystemFsm *f, uint16_t center, uint16_t half_range)
     TargetTracking_SearchSector(center, half_range, &f->search.min_angle, &f->search.max_angle);
     f->status.search_range_tenths = half_range;
 }
-static uint16_t TrackingCenter(const SystemFsm *f, uint32_t now)
+static void BeginLocalization(SystemFsm *f, uint32_t now, uint16_t origin,
+                              int8_t direction)
 {
-    /* A short lead compensates delayed steering. The filter still bounds
-     * the projection from the last accepted observation to 500 ms. */
-    return TargetTracking_PredictAngle(&f->target, now + TARGET_STEERING_LEAD_MS);
+    f->localize_origin_tenths = LimitAngle(origin);
+    f->localize_direction = direction < 0 ? -1 : 1;
+    f->localize_symmetric = false;
+    f->localize_opposite_phase = false;
+    f->localize_alternating = false;
+    f->localize_alternate_phase = false;
+    f->localize_had_target = f->target.has_sample;
+    f->localize_hits = 0U;
+    f->localize_sweeps = 0U;
+    f->localize_candidate_angle_tenths = 0U;
+    f->localize_candidate_distance_cm = 0U;
+    f->localize_offset_tenths = LOCALIZE_STEP_TENTHS;
+    f->localize_goal_tenths = LimitAngle((int32_t)f->localize_origin_tenths +
+        f->localize_direction * (int32_t)f->localize_offset_tenths);
+    if (f->localize_goal_tenths == f->localize_origin_tenths) {
+        f->localize_direction = -f->localize_direction;
+        f->localize_goal_tenths = LimitAngle((int32_t)f->localize_origin_tenths +
+            f->localize_direction * (int32_t)f->localize_offset_tenths);
+    }
+    f->arrived = false;
+    f->slew_fraction = 0U;
+    f->status.search_range_tenths = LOCALIZE_SEARCH_RANGE_TENTHS;
+    Enter(f, SYSTEM_LOCALIZE, now);
+}
+static void BeginLost(SystemFsm *f, uint32_t now, uint16_t center)
+{
+    TargetTracking_BeginReacquire(&f->target);
+    f->lost_stage = 0U;
+    SearchInit(f, center, LOST_SEARCH_RANGE_1_TENTHS);
+    Enter(f, SYSTEM_LOST, now);
+}
+static int8_t TargetSearchDirection(const SystemFsm *f)
+{
+    int32_t rate = f->target.angular_velocity_tenths_s;
+    int32_t magnitude = rate < 0 ? -rate : rate;
+    if (f->target.accepted_observations >= TRACK_FILTER_MIN_OBSERVATIONS &&
+        magnitude >= (int32_t)LOCALIZE_DIRECTION_MIN_TENTHS_S) {
+        return rate < 0 ? -1 : 1;
+    }
+    return f->target_search_direction < 0 ? -1 : 1;
 }
 static void ResumeScan(SystemFsm *f, uint32_t now)
 {
-    if ((f->status.state == SYSTEM_VERIFY || f->status.state == SYSTEM_ACQUIRE) &&
-        (f->status.verify_trigger & VERIFY_SOURCE_LIDAR)) {
-        f->suppression_active = true;
-        f->suppression_ms = now;
-        f->suppressed_angle = f->event_lidar_angle;
-        f->suppressed_distance = f->event_lidar_distance;
-    }
+    f->suppression_active = false;
     Enter(f, SYSTEM_SCAN, now);
     f->resume_pending = true;
     f->arrived = false;
     f->cooldown_ms = now; f->cooldown_active = true;
     f->changed_count = 0U; f->radar_motion_count = 0U;
+    f->radar_motion_sign = 0;
+    f->radar_motion_distance_cm = 0U;
     f->status.target_valid = false;
     f->status.search_range_tenths = 0U;
 }
@@ -55,8 +104,43 @@ static bool RadarFresh(const SystemInputs *in, uint32_t now)
 static bool RadarMoving(const SystemRadar *r)
 {
     int32_t speed = r->speed_cms;
+    int32_t magnitude = speed < 0 ? -speed : speed;
     return r->present && r->speed_valid &&
-        (speed < 0 ? -speed : speed) > (int32_t)RADAR_MOTION_MIN_CMS;
+        magnitude >= (int32_t)RADAR_MOTION_MIN_CMS &&
+        magnitude <= (int32_t)RADAR_MOTION_MAX_CMS;
+}
+static void UpdateRadarMotionEvidence(SystemFsm *f, const SystemRadar *radar,
+                                      bool new_radar, bool radar_ok)
+{
+    if (!radar_ok) {
+        f->radar_motion_count = 0U;
+        f->radar_motion_sign = 0;
+        f->radar_motion_distance_cm = 0U;
+        return;
+    }
+    if (!new_radar) return;
+    if (!RadarMoving(radar)) {
+        f->radar_motion_count = 0U;
+        f->radar_motion_sign = 0;
+        f->radar_motion_distance_cm = 0U;
+        return;
+    }
+    if (!radar->distance_valid || radar->distance_cm == 0U) {
+        f->radar_motion_count = 0U;
+        f->radar_motion_sign = 0;
+        f->radar_motion_distance_cm = 0U;
+        return;
+    }
+    int8_t direction = radar->speed_cms < 0 ? -1 : 1;
+    if (f->radar_motion_sign != direction ||
+        (f->radar_motion_distance_cm > 0U &&
+         AbsDiff(f->radar_motion_distance_cm, radar->distance_cm) > RADAR_RANGE_COHERENCE_CM)) {
+        f->radar_motion_sign = direction;
+        f->radar_motion_count = 1U;
+    } else if (f->radar_motion_count < RADAR_MOTION_CONFIRM_SAMPLES) {
+        f->radar_motion_count++;
+    }
+    f->radar_motion_distance_cm = radar->distance_cm;
 }
 static uint32_t LidarCommandTime(const SystemLidar *lidar)
 {
@@ -90,12 +174,14 @@ static void BeginMapping(SystemFsm *f)
     f->suppression_active = false;
     f->changed_count = 0U;
     f->radar_motion_count = 0U;
+    f->radar_motion_sign = 0;
+    f->radar_motion_distance_cm = 0U;
     f->status.verify_trigger = 0U;
     f->status.classification = OBJECT_UNKNOWN;
 }
 
 static void MapInitialSweeps(SystemFsm *f, const SystemInputs *in, uint32_t now,
-                            bool new_lidar, bool lidar_ok, bool moving_radar)
+                            bool new_lidar, bool lidar_ok)
 {
     const uint32_t cycle_ms = 2U * SCAN_HALF_CYCLE_MS;
     const SystemLidar *lidar = &in->lidar;
@@ -104,9 +190,9 @@ static void MapInitialSweeps(SystemFsm *f, const SystemInputs *in, uint32_t now,
         sample_offset < cycle_ms &&
         (uint32_t)(now - lidar->received_ms) <= LIDAR_MAX_AGE_MS) {
         /* Samples delivered after the reversal still belong to their original
-         * pass. Positive radar evidence excludes the sampled bin, not a bearing. */
+         * pass. Two-leg range consistency rejects moving clutter at freeze. */
         uint32_t pass = sample_offset < SCAN_HALF_CYCLE_MS ? 1U : 2U;
-        if (moving_radar || !lidar_ok) {
+        if (!lidar_ok) {
             BackgroundMap_Exclude(&f->background, lidar->angle_tenths, pass);
         } else {
             BackgroundMap_Observe(&f->background, lidar->angle_tenths,
@@ -148,7 +234,7 @@ void SystemFsm_Init(SystemFsm *f, uint32_t now)
     TargetTracking_Reset(&f->target);
 }
 static void Scan(SystemFsm *f, const SystemInputs *in, uint32_t now,
-                 uint32_t dt, bool new_lidar, bool new_radar, bool lidar_ok, bool radar_ok)
+                 uint32_t dt, bool new_lidar, bool lidar_ok)
 {
     if (f->resume_pending) {
         MoveToward(f, f->saved_scan_angle, dt, PAN_MAX_SPEED_TENTHS_S);
@@ -168,20 +254,14 @@ static void Scan(SystemFsm *f, const SystemInputs *in, uint32_t now,
     f->status.scan_phase = f->scan.phase;
     f->status.pan_tenths = PulseAngle(f->scan.pulse_us);
     if (f->scan.phase == TOWER_SCAN_POSITIONING_START) return;
-    bool moving_radar = radar_ok && RadarMoving(&in->radar);
     if (f->status.map_phase == MAP_POSITIONING ||
         (f->remap_requested && f->scan.motion_started_ms != previous_cycle &&
          f->scan.phase == TOWER_SCAN_FORWARD)) {
         BeginMapping(f);
     }
     if (f->status.map_phase != MAP_FROZEN) {
-        MapInitialSweeps(f, in, now, new_lidar, lidar_ok, moving_radar);
+        MapInitialSweeps(f, in, now, new_lidar, lidar_ok);
         return;
-    }
-    if (new_radar) {
-        if (moving_radar) {
-            if (f->radar_motion_count < EVENT_CONFIRM_SAMPLES) f->radar_motion_count++;
-        } else f->radar_motion_count = 0U;
     }
     bool scan_sample = lidar_ok && FromCurrentScanPass(&f->scan, &in->lidar, now);
     bool changed = scan_sample && BackgroundMap_IsChange(&f->background,
@@ -189,16 +269,15 @@ static void Scan(SystemFsm *f, const SystemInputs *in, uint32_t now,
     if (f->suppression_active && (uint32_t)(now - f->suppression_ms) >= LIDAR_REPEAT_SUPPRESSION_MS) {
         f->suppression_active = false;
     }
-    if (changed && f->suppression_active &&
-        AbsDiff(f->suppressed_angle, in->lidar.angle_tenths) <= 2U * ANGLE_UNCERTAINTY_TENTHS &&
-        AbsDiff(f->suppressed_distance, in->lidar.distance_cm) <= VERIFY_LIDAR_COHERENCE_CM) {
-        changed = false;
-    }
     if (new_lidar) {
         if (changed) {
-            if (AbsDiff(in->lidar.angle_tenths, f->last_change_angle) >
-                EVENT_LIDAR_MAX_ANGLE_STEP_TENTHS) f->changed_count = 0U;
+            if (f->changed_count &&
+                (AbsDiff(in->lidar.angle_tenths, f->last_change_angle) >
+                     EVENT_LIDAR_MAX_ANGLE_STEP_TENTHS ||
+                 AbsDiff(in->lidar.distance_cm, f->event_lidar_distance) >
+                     VERIFY_LIDAR_COHERENCE_CM)) f->changed_count = 0U;
             f->last_change_angle = in->lidar.angle_tenths;
+            f->event_lidar_distance = in->lidar.distance_cm;
             if (f->changed_count < EVENT_CONFIRM_SAMPLES) f->changed_count++;
         } else f->changed_count = 0U;
     }
@@ -206,30 +285,62 @@ static void Scan(SystemFsm *f, const SystemInputs *in, uint32_t now,
         f->cooldown_active = false;
     }
     bool lidar_trigger = changed && f->changed_count >= EVENT_CONFIRM_SAMPLES;
-    bool radar_trigger = moving_radar && f->radar_motion_count >= EVENT_CONFIRM_SAMPLES;
-    if (!f->cooldown_active && (lidar_trigger || radar_trigger)) {
-        /* Freeze both scan clock and output; radar is only sector evidence. */
+    if (!f->cooldown_active && lidar_trigger) {
+        /* A mapped LiDAR foreground hit is the only object lock trigger. */
         ScanMotion_Pause(&f->scan, now);
         f->saved_scan_angle = f->status.pan_tenths;
         f->frozen_angle = f->status.pan_tenths;
-        f->status.verify_trigger = (uint8_t)((lidar_trigger ? VERIFY_SOURCE_LIDAR : 0U) |
-                                            (radar_trigger ? VERIFY_SOURCE_RADAR : 0U));
+        f->status.verify_trigger = VERIFY_SOURCE_LIDAR;
         f->event_lidar_angle = in->lidar.angle_tenths;
         f->event_lidar_distance = in->lidar.distance_cm;
-        f->radar_sector_angle = moving_radar && in->radar.orientation_valid &&
-            in->radar.angle_tenths <= 1800U ? in->radar.angle_tenths : f->frozen_angle;
         f->status.classification = OBJECT_UNKNOWN;
         ObjectDetection_Begin(&f->verification, now + SERVO_SETTLE_MS, f->status.verify_trigger);
         Enter(f, SYSTEM_VERIFY, now);
     }
 }
+static bool HoldForeground(SystemFsm *f, uint32_t now, uint16_t angle_tenths,
+                           uint16_t distance_cm, uint32_t measurement_ms,
+                           bool restart_tracker)
+{
+    TargetObservation_t observation = {.valid = true, .evidence = true,
+        .angle_tenths = angle_tenths, .distance_cm = distance_cm,
+        .received_ms = measurement_ms, .pass_id = ++f->search.pass_id};
+    bool had_sample = f->target.has_sample;
+    uint16_t previous_angle = f->target.angle_tenths;
+    bool accepted = false;
+    if (!restart_tracker && f->target.has_sample)
+        accepted = TargetTracking_Observe(&f->target, &observation, now);
+    if (!accepted) {
+        TargetTracking_Reset(&f->target);
+        accepted = TargetTracking_Seed(&f->target, &observation, now, 0, false);
+    }
+    if (!accepted) return false;
+    if (had_sample) {
+        int32_t delta = (int32_t)observation.angle_tenths - (int32_t)previous_angle;
+        if (delta >= (int32_t)ANGLE_UNCERTAINTY_TENTHS) f->target_search_direction = 1;
+        else if (delta <= -(int32_t)ANGLE_UNCERTAINTY_TENTHS) f->target_search_direction = -1;
+    }
+    /* The LiDAR orientation belongs to the measurement timestamp. During a
+     * moving LOCALIZE sweep the command has already advanced, so return to the
+     * measured bearing before holding the target. */
+    uint16_t current_angle = f->status.pan_tenths;
+    f->frozen_angle = angle_tenths;
+    f->track_settle_until_ms = restart_tracker ? now - SERVO_SETTLE_MS :
+        now + ServoTravelMs(current_angle, angle_tenths) + SERVO_SETTLE_MS;
+    f->track_missing_count = 0U;
+    f->status.classification = OBJECT_SEARCH_LIDAR;
+    Enter(f, SYSTEM_TRACK, now);
+    return true;
+}
+
 static void Verify(SystemFsm *f, const SystemInputs *in, uint32_t now,
-                   bool new_lidar, bool new_radar, bool lidar_ok, bool radar_ok)
+                   bool new_lidar, bool lidar_ok)
 {
     f->status.pan_tenths = f->frozen_angle;
-    if ((uint32_t)(now - f->entered_ms) < SERVO_SETTLE_MS) return;
+    uint32_t elapsed = now - f->entered_ms;
+    if (elapsed < SERVO_SETTLE_MS) return;
     bool lidar_settled = lidar_ok &&
-        (uint32_t)(now - LidarCommandTime(&in->lidar)) <= (uint32_t)(now - f->entered_ms) &&
+        (uint32_t)(now - LidarCommandTime(&in->lidar)) <= elapsed &&
         AbsDiff(in->lidar.angle_tenths, f->frozen_angle) <= ANGLE_UNCERTAINTY_TENTHS;
     if (new_lidar && (uint32_t)(now - in->lidar.received_ms) <= LIDAR_MAX_AGE_MS) {
         bool changed = lidar_settled && BackgroundMap_IsChange(&f->background,
@@ -237,60 +348,169 @@ static void Verify(SystemFsm *f, const SystemInputs *in, uint32_t now,
         ObjectDetection_AddLidar(&f->verification, in->lidar.measurement_ms,
             in->lidar.distance_cm, lidar_settled, changed);
     }
-    if (new_radar && radar_ok) {
-        ObjectDetection_AddRadar(&f->verification, in->radar.received_ms - RADAR_TRANSPORT_DELAY_MS,
-                                  RadarMoving(&in->radar));
-    }
-    if ((uint32_t)(now - f->entered_ms) < SERVO_SETTLE_MS + VERIFY_DURATION_MS) return;
-    f->status.classification = ObjectDetection_ClassifyAt(&f->verification, now);
-    ++f->status.verify_results;
-    bool local = f->status.classification == OBJECT_SEARCH_LIDAR;
-    if (!local && f->status.classification != OBJECT_SEARCH_RADAR) {
-        ResumeScan(f, now);
+
+    if (f->verification.lidar_hits >= VERIFY_MIN_LIDAR_SAMPLES &&
+        f->verification.lidar_valid &&
+        (uint32_t)(now - f->verification.lidar_ms) <= LIDAR_MAX_AGE_MS) {
+        ++f->status.verify_results;
+        int8_t direction = f->scan.phase == TOWER_SCAN_BACKWARD ? -1 : 1;
+        f->target_search_direction = direction;
+        (void)HoldForeground(f, now, f->frozen_angle,
+            f->verification.lidar_distance_cm, f->verification.lidar_ms, true);
         return;
     }
-    TargetTracking_Reset(&f->target);
-    f->candidate_moved = false;
-    SearchInit(f, local ? f->event_lidar_angle : f->radar_sector_angle,
-              local ? ACQUIRE_LOCAL_RANGE_TENTHS : RADAR_SECTOR_HALF_TENTHS);
-    Enter(f, SYSTEM_ACQUIRE, now);
+    if (elapsed < SERVO_SETTLE_MS + VERIFY_DURATION_MS) return;
+
+    f->status.classification = ObjectDetection_ClassifyAt(&f->verification, now);
+    ++f->status.verify_results;
+    if (f->status.verify_trigger & VERIFY_SOURCE_LIDAR) {
+        int8_t direction = f->scan.phase == TOWER_SCAN_BACKWARD ? -1 : 1;
+        f->target_search_direction = direction;
+        BeginLocalization(f, now, f->frozen_angle, direction);
+    } else {
+        ResumeScan(f, now);
+    }
+}
+static void Localize(SystemFsm *f, const SystemInputs *in, uint32_t now,
+                     uint32_t dt, bool new_lidar, bool lidar_ok)
+{
+    MoveToward(f, f->localize_goal_tenths, dt, SEARCH_SPEED_TENTHS_S);
+    if (new_lidar && lidar_ok &&
+        (uint32_t)(now - in->lidar.received_ms) <= LIDAR_MAX_AGE_MS) {
+        bool foreground = in->lidar.distance_cm > 0U &&
+            in->lidar.distance_cm <= TARGET_TRACK_MAX_CM &&
+            BackgroundMap_IsChange(&f->background, in->lidar.angle_tenths,
+                                   in->lidar.distance_cm);
+        bool coherent = f->localize_hits == 0U ||
+            (AbsDiff(in->lidar.distance_cm, f->localize_candidate_distance_cm) <=
+                 VERIFY_LIDAR_COHERENCE_CM &&
+             AbsDiff(in->lidar.angle_tenths, f->localize_candidate_angle_tenths) <=
+                 EVENT_LIDAR_MAX_ANGLE_STEP_TENTHS);
+        if (foreground) {
+            if (!coherent) f->localize_hits = 0U;
+            if (f->localize_hits == 0U) {
+                f->localize_candidate_angle_tenths = in->lidar.angle_tenths;
+                f->localize_candidate_distance_cm = in->lidar.distance_cm;
+                f->localize_hits = 1U;
+            } else if (f->localize_hits < LOCALIZE_MIN_LIDAR_SAMPLES) {
+                f->localize_hits++;
+            }
+            if (f->localize_hits >= LOCALIZE_MIN_LIDAR_SAMPLES) {
+                uint16_t angle = (uint16_t)(((uint32_t)f->localize_candidate_angle_tenths +
+                    in->lidar.angle_tenths + 1U) / 2U);
+                uint16_t distance = (uint16_t)(((uint32_t)f->localize_candidate_distance_cm +
+                    in->lidar.distance_cm + 1U) / 2U);
+                if (HoldForeground(f, now, angle, distance, in->lidar.measurement_ms, false)) {
+                    int32_t displacement = (int32_t)angle - (int32_t)f->localize_origin_tenths;
+                    if (displacement >= (int32_t)ANGLE_UNCERTAINTY_TENTHS)
+                        f->target_search_direction = 1;
+                    else if (displacement <= -(int32_t)ANGLE_UNCERTAINTY_TENTHS)
+                        f->target_search_direction = -1;
+                    return;
+                }
+                f->localize_hits = 0U;
+            }
+        } else {
+            f->localize_hits = 0U;
+        }
+    }
+
+    if (f->status.pan_tenths == f->localize_goal_tenths) {
+        /* Probe both sides at the same offset before expanding the search.
+         * This prevents a target moving opposite to the first guess from
+         * waiting through an entire 30-degree sweep. */
+        f->localize_direction = (int8_t)-f->localize_direction;
+        if (f->localize_sweeps == 0U) {
+            f->localize_sweeps = 1U;
+        } else {
+            f->localize_sweeps = 0U;
+            if (f->localize_offset_tenths >= LOCALIZE_SEARCH_RANGE_TENTHS) {
+                uint16_t center = f->target.has_sample ? f->target.angle_tenths :
+                                  f->localize_origin_tenths;
+                BeginLost(f, now, center);
+                return;
+            }
+            uint16_t next_offset = (uint16_t)(f->localize_offset_tenths +
+                                               LOCALIZE_STEP_TENTHS);
+            f->localize_offset_tenths = next_offset > LOCALIZE_SEARCH_RANGE_TENTHS ?
+                LOCALIZE_SEARCH_RANGE_TENTHS : next_offset;
+        }
+        f->localize_goal_tenths = LimitAngle((int32_t)f->localize_origin_tenths +
+            f->localize_direction * (int32_t)f->localize_offset_tenths);
+        f->localize_hits = 0U;
+        f->slew_fraction = 0U;
+    }
+}
+
+static void TrackHold(SystemFsm *f, const SystemInputs *in, uint32_t now,
+                      bool new_lidar, bool lidar_ok)
+{
+    f->status.pan_tenths = f->frozen_angle;
+    if (new_lidar && TimeReached(LidarCommandTime(&in->lidar),
+                                 f->track_settle_until_ms)) {
+        bool settled_sample = lidar_ok &&
+            AbsDiff(in->lidar.angle_tenths, f->frozen_angle) <= ANGLE_UNCERTAINTY_TENTHS &&
+            TimeReached(LidarCommandTime(&in->lidar), f->track_settle_until_ms);
+        bool foreground = settled_sample && in->lidar.distance_cm > 0U &&
+            in->lidar.distance_cm <= TARGET_TRACK_MAX_CM &&
+            BackgroundMap_IsChange(&f->background, in->lidar.angle_tenths,
+                                   in->lidar.distance_cm);
+        if (foreground) {
+            f->track_missing_count = 0U;
+            f->target.distance_cm = in->lidar.distance_cm;
+        } else if (f->track_missing_count < TRACK_LOST_SAMPLES) {
+            f->track_missing_count++;
+        }
+        if (f->track_missing_count >= TRACK_LOST_SAMPLES) {
+            BeginLocalization(f, now, f->frozen_angle, TargetSearchDirection(f));
+            return;
+        }
+    }
+    if ((uint32_t)(now - f->last_lidar_ms) > TRACK_SENSOR_STALE_MS) {
+        BeginLocalization(f, now, f->frozen_angle, TargetSearchDirection(f));
+    }
 }
 /* Returns true when accepting a cluster changed the search sector. */
 static bool CompleteCluster(SystemFsm *f, uint32_t now)
 {
     if (f->search.hits >= SEARCH_MIN_HITS) {
+        uint32_t observation_pass = f->search.pass_id;
+        if (f->status.state == SYSTEM_TRACK) {
+            observation_pass = ++f->search.pass_id;
+        }
         TargetObservation_t o = {.valid = true, .evidence = true,
             .angle_tenths = (uint16_t)(f->search.angle_sum / f->search.hits),
             .distance_cm = (uint16_t)(f->search.distance_sum / f->search.hits),
             .received_ms = f->search.first_hit_ms + f->search.time_sum / f->search.hits,
-            .pass_id = f->search.pass_id};
+            .pass_id = observation_pass};
         bool had_candidate = f->target.has_sample;
         uint32_t previous_ms = f->target.last_received_ms;
-        bool confirmed = TargetTracking_Observe(&f->target, &o, now);
+        uint16_t previous_angle = f->target.angle_tenths;
+        bool confirmed;
+        if (f->status.state == SYSTEM_LOST) {
+            TargetTracking_Reset(&f->target);
+            confirmed = TargetTracking_Seed(&f->target, &o, now, 0, false);
+        } else {
+            confirmed = TargetTracking_Observe(&f->target, &o, now);
+        }
         bool accepted = f->target.has_sample && (!had_candidate || previous_ms != f->target.last_received_ms);
-        if (accepted && (!had_candidate || f->target.confirmations == 1U)) {
-            f->candidate_origin_angle = o.angle_tenths;
-            f->candidate_origin_distance = o.distance_cm;
-            if (f->status.state == SYSTEM_ACQUIRE) f->candidate_moved = false;
+        if (accepted && had_candidate) {
+            int32_t angle_delta = (int32_t)f->target.angle_tenths - (int32_t)previous_angle;
+            if (angle_delta >= (int32_t)ANGLE_UNCERTAINTY_TENTHS)
+                f->target_search_direction = 1;
+            else if (angle_delta <= -(int32_t)ANGLE_UNCERTAINTY_TENTHS)
+                f->target_search_direction = -1;
         }
-        if (accepted && (AbsDiff(o.angle_tenths, f->candidate_origin_angle) >
-                2U * ANGLE_UNCERTAINTY_TENTHS ||
-                AbsDiff(o.distance_cm, f->candidate_origin_distance) >= TARGET_MOVEMENT_DELTA_CM))
-            f->candidate_moved = true;
-        /* A repeated, stationary change of background is not a moving target. */
         if (confirmed && f->status.state != SYSTEM_TRACK &&
-            (f->status.state == SYSTEM_LOST || f->candidate_moved)) {
+            f->status.state == SYSTEM_LOST) {
+            /* The cluster is centered on measured LiDAR bearings; the PAN
+             * command may have moved beyond it while the cluster was formed. */
+            f->frozen_angle = o.angle_tenths;
+            f->track_settle_until_ms = now +
+                ServoTravelMs(f->status.pan_tenths, o.angle_tenths) + SERVO_SETTLE_MS;
+            f->track_missing_count = 0U;
             Enter(f, SYSTEM_TRACK, now);
-            SearchInit(f, TrackingCenter(f, now), TRACK_SEARCH_RANGE_TENTHS);
             return true;
-        } else if ((f->status.state == SYSTEM_ACQUIRE || f->status.state == SYSTEM_LOST) && accepted &&
-                   f->status.search_range_tenths > ACQUIRE_LOCAL_RANGE_TENTHS) {
-            SearchInit(f, f->target.angle_tenths, ACQUIRE_LOCAL_RANGE_TENTHS);
-            return true;
-        }
-        if (accepted && f->status.state == SYSTEM_TRACK) {
-            TargetTracking_SearchSector(TrackingCenter(f, now),
-                TRACK_SEARCH_RANGE_TENTHS, &f->search.min_angle, &f->search.max_angle);
         }
     }
     f->search.hits = 0U; f->search.angle_sum = 0U; f->search.distance_sum = 0U;
@@ -308,7 +528,7 @@ static void Search(SystemFsm *f, const SystemInputs *in, uint32_t now,
      * confirmed background can seed a track. Radar alone cannot supply evidence. */
     if (candidate) {
         if (f->search.hits && (AbsDiff(in->lidar.distance_cm, f->search.candidate_distance) >
-            TARGET_ASSOCIATION_DISTANCE_CM || (uint32_t)(in->lidar.received_ms -
+            VERIFY_LIDAR_COHERENCE_CM || (uint32_t)(in->lidar.received_ms -
             f->search.last_hit_ms) > LIDAR_MAX_AGE_MS) && CompleteCluster(f, now)) return;
         f->search.candidate_distance = in->lidar.distance_cm;
         if (!f->search.hits) f->search.first_hit_ms = in->lidar.received_ms;
@@ -317,21 +537,21 @@ static void Search(SystemFsm *f, const SystemInputs *in, uint32_t now,
         f->search.angle_sum += in->lidar.angle_tenths;
         f->search.distance_sum += in->lidar.distance_cm;
         f->search.last_hit_ms = in->lidar.received_ms;
+        if (f->status.state == SYSTEM_TRACK && f->search.hits >= SEARCH_MIN_HITS) {
+            if (CompleteCluster(f, now)) return;
+        }
     } else if ((new_lidar && f->search.hits) ||
                (f->search.hits && (uint32_t)(now - f->search.last_hit_ms) > SERVO_SETTLE_MS)) {
         if (CompleteCluster(f, now)) return;
     }
+    /* SEARCH is used only by LOST. TRACK is deliberately stationary: the
+     * LiDAR beam stays on the last foreground bearing until it is lost. */
     uint16_t end = f->search.forward ? f->search.max_angle : f->search.min_angle;
     MoveToward(f, end, dt, SEARCH_SPEED_TENTHS_S);
     if (f->status.pan_tenths == end) {
         if (CompleteCluster(f, now)) return;
         f->search.forward = !f->search.forward;
         f->search.pass_id++;
-        if (f->status.state == SYSTEM_TRACK) {
-            uint16_t center = TrackingCenter(f, now);
-            TargetTracking_SearchSector(center, TRACK_SEARCH_RANGE_TENTHS,
-                &f->search.min_angle, &f->search.max_angle);
-        }
     }
 }
 void SystemFsm_Update(SystemFsm *f, const SystemInputs *in, uint32_t now)
@@ -342,10 +562,14 @@ void SystemFsm_Update(SystemFsm *f, const SystemInputs *in, uint32_t now)
     bool new_radar = in->radar.has_sample && (!f->have_radar || f->last_radar_ms != in->radar.received_ms);
     if (!lidar_ok || (f->have_lidar && (uint32_t)(now - f->last_lidar_ms) > LIDAR_MAX_AGE_MS))
         f->changed_count = 0U;
-    if (!radar_ok || (f->have_radar && (uint32_t)(now - f->last_radar_ms) > RADAR_MAX_AGE_MS))
+    if (!radar_ok || (f->have_radar && (uint32_t)(now - f->last_radar_ms) > RADAR_MAX_AGE_MS)) {
         f->radar_motion_count = 0U;
+        f->radar_motion_sign = 0;
+        f->radar_motion_distance_cm = 0U;
+    }
     if (new_lidar) { f->last_lidar_ms = in->lidar.received_ms; f->have_lidar = true; }
     if (new_radar) { f->last_radar_ms = in->radar.received_ms; f->have_radar = true; }
+    UpdateRadarMotionEvidence(f, &in->radar, new_radar, radar_ok);
     f->status.sensor_faults = (uint8_t)((!lidar_ok ? 1U : 0U) | (!radar_ok ? 2U : 0U));
     /* Different ranges may be two different objects: diagnostic only, never
      * force the radar bearing onto the LiDAR beam. */
@@ -356,21 +580,13 @@ void SystemFsm_Update(SystemFsm *f, const SystemInputs *in, uint32_t now)
     f->status.lidar_orientation_valid = lidar_ok;
     f->status.associated_lidar_ms = in->lidar.measurement_ms;
     switch (f->status.state) {
-    case SYSTEM_SCAN: Scan(f, in, now, dt, new_lidar, new_radar, lidar_ok, radar_ok); break;
-    case SYSTEM_VERIFY: Verify(f, in, now, new_lidar, new_radar, lidar_ok, radar_ok); break;
-    case SYSTEM_ACQUIRE:
-        Search(f, in, now, dt, new_lidar, lidar_ok);
-        if (f->status.state == SYSTEM_ACQUIRE && (uint32_t)(now - f->entered_ms) >= ACQUIRE_TIMEOUT_MS)
-            ResumeScan(f, now);
+    case SYSTEM_SCAN: Scan(f, in, now, dt, new_lidar, lidar_ok); break;
+    case SYSTEM_VERIFY: Verify(f, in, now, new_lidar, lidar_ok); break;
+    case SYSTEM_LOCALIZE:
+        Localize(f, in, now, dt, new_lidar, lidar_ok);
         break;
     case SYSTEM_TRACK:
-        Search(f, in, now, dt, new_lidar, lidar_ok);
-        if ((uint32_t)(now - f->target.last_received_ms) >= TRACK_LOST_MS) {
-            TargetTracking_BeginReacquire(&f->target);
-            f->lost_stage = 0U;
-            SearchInit(f, TargetTracking_PredictAngle(&f->target, now), LOST_SEARCH_RANGE_1_TENTHS);
-            Enter(f, SYSTEM_LOST, now);
-        }
+        TrackHold(f, in, now, new_lidar, lidar_ok);
         break;
     case SYSTEM_LOST: {
         uint32_t elapsed = now - f->entered_ms;
@@ -394,16 +610,18 @@ void SystemFsm_Update(SystemFsm *f, const SystemInputs *in, uint32_t now)
     f->status.background_here_distance_cm = f->status.background_here_valid ?
         background_here.distance_cm : 0U;
     f->status.background_confidence = background_here.confidence;
-    f->status.target_valid = f->status.state == SYSTEM_TRACK && f->target.confirmed;
-    f->status.candidate_valid = f->status.state != SYSTEM_SCAN && f->status.state != SYSTEM_VERIFY &&
-        f->target.has_sample;
-    f->status.candidate_angle_tenths = f->target.angle_tenths;
+    f->status.target_valid = f->target.confirmed &&
+        (f->status.state == SYSTEM_TRACK ||
+         (f->status.state == SYSTEM_LOCALIZE && f->localize_had_target));
+    f->status.target_observations = f->target.accepted_observations;
+    f->status.filter_guidance_active = f->status.state == SYSTEM_TRACK &&
+        f->target.accepted_observations >= TRACK_FILTER_MIN_OBSERVATIONS;
     f->status.target_tenths = f->target.angle_tenths;
     f->status.target_distance_cm = f->target.distance_cm;
     TargetEstimate_t estimate;
     uint32_t prediction_time = f->status.state == SYSTEM_TRACK ?
         now + TARGET_STEERING_LEAD_MS : now;
-    f->status.estimate_valid = f->status.candidate_valid &&
+    f->status.estimate_valid = f->status.target_valid &&
         TargetTracking_GetEstimate(&f->target, prediction_time, &estimate);
     if (f->status.estimate_valid) {
         f->status.estimated_angle_tenths = (int16_t)(estimate.angle_deg * 10.0f + 0.5f);
@@ -419,7 +637,7 @@ const char *SystemFsm_StateName(SystemState s)
     switch (s) {
     case SYSTEM_SCAN: return "SCAN";
     case SYSTEM_VERIFY: return "VERIFY";
-    case SYSTEM_ACQUIRE: return "ACQUIRE";
+    case SYSTEM_LOCALIZE: return "LOCALIZE";
     case SYSTEM_TRACK: return "TRACK";
     case SYSTEM_LOST: return "LOST";
     default: return "UNKNOWN";

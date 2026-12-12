@@ -42,7 +42,7 @@ static bool TriggerRadarVerification(SystemFsm *fsm)
         SystemInputs empty = {0};
         SystemFsm_Update(fsm, &empty, now);
     }
-    for (uint32_t frame = 0U; frame < EVENT_CONFIRM_SAMPLES; ++frame) {
+    for (uint32_t frame = 0U; frame < RADAR_MOTION_CONFIRM_SAMPLES; ++frame) {
         uint32_t now = 21000U + frame * CONTROL_PERIOD_MS;
         SystemInputs input = Frame(now, fsm->status.pan_tenths, 300U, 300U, 30);
         SystemFsm_Update(fsm, &input, now);
@@ -647,7 +647,7 @@ static bool RadarSectorScenario(bool lidar_observes_known_wall)
     SystemFsm_Init(&system_fixture, 0U);
     ConfirmFlatBackground(&system_fixture, 600U);
     uint32_t detected = 0U;
-    for (uint32_t now = 0U; now <= 5900U; now += CONTROL_PERIOD_MS) {
+    for (uint32_t now = 0U; now <= 6200U; now += CONTROL_PERIOD_MS) {
         SystemInputs input = AssociatedFrame(&history, now, 600U, 30);
         input.radar.distance_cm = 300U;
         input.radar.has_sample = now >= 5700U;

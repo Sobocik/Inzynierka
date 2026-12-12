@@ -192,9 +192,11 @@ void StartDefaultTask(void *argument)
     const char *radar_status = MeasurementStatus(radar.has_sample, true,
         radar_age, C4001_STALE_MS);
     int32_t radial_speed = radar.measurement.speed_cms;
+    int32_t radial_magnitude = radial_speed < 0 ? -radial_speed : radial_speed;
     bool radar_motion = radar.has_sample && radar_age <= C4001_STALE_MS &&
         radar.measurement.target_detected && radar.measurement.speed_valid &&
-        (radial_speed < 0 ? -radial_speed : radial_speed) > (int32_t)RADAR_MOTION_MIN_CMS;
+        radial_magnitude >= (int32_t)RADAR_MOTION_MIN_CMS &&
+        radial_magnitude <= (int32_t)RADAR_MOTION_MAX_CMS;
     if (radar.has_sample && radar_age <= C4001_STALE_MS) {
       if (!radar.measurement.target_detected) {
         radar_status = "BRAK_OBIEKTU";
@@ -262,15 +264,15 @@ void StartDefaultTask(void *argument)
       FormatSignedTenths(estimate_speed, sizeof(estimate_speed), tower.system.estimated_speed_tenths_s);
     }
     len = snprintf(tracking_buf, sizeof(tracking_buf),
-        "[TRACKING] CAND:%u CAND_ANG:%u.%u TARGET:%u ANG:%u.%u DIST:%u RANGE:%u ASSOC:%u@%lu "
+        "[TRACKING] TARGET:%u ANG:%u.%u DIST:%u RANGE:%u ASSOC:%u@%lu OBS:%u GUIDE:%s "
         "KF_VALID:%u KF_ANGLE:%s KF_OMEGA:%s deg/s PRED:%u.%u EST_SD:%u.%u PRED_SD:%u.%u | "
         "[DIAG] EVT_DROP:%lu TX_ERR:%lu PWM_ERR:%lu CONTROL_MAX_GAP_MS:%lu LATE_TICKS:%lu\r\n",
-        (unsigned)tower.system.candidate_valid,
-        (unsigned)(tower.system.candidate_angle_tenths / 10U),
-        (unsigned)(tower.system.candidate_angle_tenths % 10U), (unsigned)tower.system.target_valid,
+        (unsigned)tower.system.target_valid,
         (unsigned)(tower.system.target_tenths / 10U), (unsigned)(tower.system.target_tenths % 10U),
         (unsigned)tower.system.target_distance_cm, (unsigned)tower.system.search_range_tenths,
         (unsigned)tower.system.lidar_orientation_valid, (unsigned long)tower.system.associated_lidar_ms,
+        (unsigned)tower.system.target_observations,
+        tower.system.filter_guidance_active ? "FILTER" : "MEASURED",
         (unsigned)tower.system.estimate_valid, estimate_angle, estimate_speed,
         (unsigned)(tower.system.predicted_angle_tenths / 10U),
         (unsigned)(tower.system.predicted_angle_tenths % 10U),
@@ -352,8 +354,10 @@ static void TelemetryEvent(const TowerControl_Event_t *event)
         (unsigned)(status->pan_tenths / 10U), (unsigned)(status->pan_tenths % 10U),
         (unsigned)(status->tilt_tenths / 10U), (unsigned)(status->tilt_tenths % 10U),
         VerifySourceName(status->verify_trigger),
-        event->previous_state == SYSTEM_TRACK && status->state == SYSTEM_LOST ? " TARGET_LOST" :
-        event->previous_state == SYSTEM_LOST && status->state == SYSTEM_TRACK ? " TARGET_RECOVERED" : "");
+        event->previous_state == SYSTEM_TRACK && status->state == SYSTEM_LOCALIZE ? " TARGET_SEARCH" :
+        event->previous_state == SYSTEM_LOCALIZE && status->state == SYSTEM_LOST ? " TARGET_LOST" :
+        (event->previous_state == SYSTEM_LOST || event->previous_state == SYSTEM_LOCALIZE) &&
+            status->state == SYSTEM_TRACK ? " TARGET_RECOVERED" : "");
     break;
   case TOWER_EVENT_VERIFY:
     length = snprintf(buffer, sizeof(buffer),
@@ -362,14 +366,6 @@ static void TelemetryEvent(const TowerControl_Event_t *event)
         VerifySourceName(status->verify_trigger),
         SystemFsm_ClassificationName(status->classification), (unsigned long)event->detail,
         (unsigned)(status->pan_tenths / 10U), (unsigned)(status->pan_tenths % 10U));
-    break;
-  case TOWER_EVENT_CANDIDATE:
-    length = snprintf(buffer, sizeof(buffer),
-        "[CANDIDATE] t=%lu seq=%lu STATE=%s VALID=%u ANGLE=%u.%u\r\n",
-        (unsigned long)event->at_ms, (unsigned long)event->sequence,
-        SystemFsm_StateName(status->state), (unsigned)status->candidate_valid,
-        (unsigned)(status->candidate_angle_tenths / 10U),
-        (unsigned)(status->candidate_angle_tenths % 10U));
     break;
   case TOWER_EVENT_TARGET:
     length = snprintf(buffer, sizeof(buffer),

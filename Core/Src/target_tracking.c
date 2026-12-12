@@ -2,8 +2,8 @@
 #include "system_config.h"
 #include <stddef.h>
 
-_Static_assert(TARGET_CONFIRM_PASSES >= 3U && TARGET_CONFIRM_PASSES <= UINT8_MAX,
-               "Target: at least three separate search passes are required");
+_Static_assert(TARGET_CONFIRM_PASSES >= 1U && TARGET_CONFIRM_PASSES <= UINT8_MAX,
+               "Target: at least one confirmation pass is required");
 _Static_assert(TARGET_MAX_ANGULAR_SPEED_TENTHS_S <= INT16_MAX &&
                TARGET_MAX_RADIAL_SPEED_CM_S <= INT16_MAX,
                "Target: velocity representation exceeded");
@@ -38,8 +38,10 @@ static uint16_t TargetTracking_LimitAngle(int32_t angle)
 
 static bool TargetTracking_Associated(const TargetTracker_t *tracker,
                                       const TargetObservation_t *observation,
-                                      uint32_t elapsed_ms, KalmanFilter *corrected)
+                                      uint32_t elapsed_ms, KalmanFilter *corrected,
+                                      bool *velocity_reversed)
 {
+    if (velocity_reversed != NULL) *velocity_reversed = false;
     int32_t expected_distance = tracker->distance_cm;
     KalmanPrediction prediction;
     KalmanPredictionMode mode = tracker->reacquiring ?
@@ -68,8 +70,26 @@ static bool TargetTracking_Associated(const TargetTracker_t *tracker,
      * large LOST covariance must not permit arbitrary nearby target swapping.
      * They are gates around the SAME Kalman mean, never a second angle model.
      */
-    if (TargetTracking_Abs((int32_t)observation->distance_cm - expected_distance) > distance_gate ||
-        angle_difference * 10.0f > (float)angle_gate) return false;
+    if (TargetTracking_Abs((int32_t)observation->distance_cm - expected_distance) > distance_gate)
+        return false;
+
+    int32_t measured_delta = (int32_t)observation->angle_tenths -
+                             (int32_t)tracker->angle_tenths;
+    bool reversed = tracker->confirmed && tracker->velocity_valid &&
+        measured_delta * (int32_t)tracker->angular_velocity_tenths_s < 0 &&
+        TargetTracking_Abs(measured_delta) >= ANGLE_UNCERTAINTY_TENTHS &&
+        TargetTracking_Abs(measured_delta) <= angle_gate;
+    if (reversed) {
+        /* A confirmed target has changed bearing opposite to the old velocity.
+         * Re-seed at the measured position with zero rate so the old prediction
+         * cannot keep steering the scan away from the reversing target. */
+        if (!KalmanFilter_Init(corrected, measured_deg, 0.0f, observation->received_ms))
+            return false;
+        if (velocity_reversed != NULL) *velocity_reversed = true;
+        return true;
+    }
+
+    if (angle_difference * 10.0f > (float)angle_gate) return false;
     *corrected = tracker->filter;
     return KalmanFilter_Update(corrected, measured_deg, observation->received_ms, mode);
 }
@@ -79,6 +99,41 @@ void TargetTracking_Reset(TargetTracker_t *tracker)
     if (tracker != NULL) {
         *tracker = (TargetTracker_t){0};
     }
+}
+
+bool TargetTracking_Seed(TargetTracker_t *tracker,
+                         const TargetObservation_t *observation,
+                         uint32_t now_ms, int16_t radial_velocity_cm_s,
+                         bool radial_velocity_valid)
+{
+    if (tracker == NULL || observation == NULL || !observation->valid ||
+        !observation->evidence || observation->angle_tenths > 1800U ||
+        observation->distance_cm == 0U ||
+        observation->distance_cm > TARGET_TRACK_MAX_CM ||
+        (uint32_t)(now_ms - observation->received_ms) > TARGET_OBSERVATION_MAX_AGE_MS) {
+        return false;
+    }
+
+    TargetTracker_t seeded = {0};
+    if (!KalmanFilter_Init(&seeded.filter,
+        (float)observation->angle_tenths / 10.0f, 0.0f, observation->received_ms)) {
+        return false;
+    }
+    seeded.angle_tenths = observation->angle_tenths;
+    seeded.distance_cm = observation->distance_cm;
+    seeded.last_received_ms = observation->received_ms;
+    seeded.last_pass_id = observation->pass_id;
+    seeded.confirmations = TARGET_CONFIRM_PASSES;
+    seeded.accepted_observations = 1U;
+    seeded.has_sample = true;
+    seeded.confirmed = true;
+    seeded.velocity_valid = radial_velocity_valid;
+    if (radial_velocity_valid) {
+        seeded.radial_velocity_cm_s = TargetTracking_LimitVelocity(
+            radial_velocity_cm_s, TARGET_MAX_RADIAL_SPEED_CM_S);
+    }
+    *tracker = seeded;
+    return true;
 }
 
 bool TargetTracking_Observe(TargetTracker_t *tracker,
@@ -97,6 +152,7 @@ bool TargetTracking_Observe(TargetTracker_t *tracker,
     uint32_t elapsed_ms = 0U;
     KalmanFilter corrected = {0};
     bool filter_updated = false;
+    bool velocity_reversed = false;
     if (tracker->has_sample) {
         elapsed_ms = observation->received_ms - tracker->last_received_ms;
         if (observation->pass_id == tracker->last_pass_id || elapsed_ms == 0U ||
@@ -106,14 +162,13 @@ bool TargetTracking_Observe(TargetTracker_t *tracker,
         const uint32_t maximum_gap = tracker->reacquiring ?
             TARGET_REACQUIRE_MAX_GAP_MS : TARGET_HISTORY_MAX_GAP_MS;
         if (elapsed_ms > maximum_gap ||
-            !TargetTracking_Associated(tracker, observation, elapsed_ms, &corrected)) {
+            !TargetTracking_Associated(tracker, observation, elapsed_ms, &corrected,
+                                       &velocity_reversed)) {
             if (tracker->confirmed || tracker->reacquiring) {
                 /* Never replace a known identity by an unrelated nearby hit. */
                 return false;
             }
-            /* A pending acquisition may start a different candidate, but it
-             * must earn all confirmations again and have independent evidence.
-             */
+            /* An unconfirmed tracker may restart only from new evidence. */
             TargetTracking_Reset(tracker);
             elapsed_ms = 0U;
         } else {
@@ -147,6 +202,10 @@ bool TargetTracking_Observe(TargetTracker_t *tracker,
     tracker->distance_cm = observation->distance_cm;
     tracker->last_received_ms = observation->received_ms;
     tracker->last_pass_id = observation->pass_id;
+    if (velocity_reversed) tracker->accepted_observations = 0U;
+    if (tracker->accepted_observations < UINT8_MAX) {
+        tracker->accepted_observations++;
+    }
     tracker->has_sample = true;
     tracker->confirmed = confirmed;
     if (confirmed) {
@@ -161,6 +220,7 @@ void TargetTracking_BeginReacquire(TargetTracker_t *tracker)
         tracker->confirmed = false;
         tracker->reacquiring = true;
         tracker->confirmations = 0U;
+        tracker->accepted_observations = 0U;
     }
 }
 

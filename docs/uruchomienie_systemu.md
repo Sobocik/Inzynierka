@@ -63,10 +63,14 @@ zgodne wyniki. Rozrzut odczytów wewnątrz każdego przejścia oraz różnica
 reprezentatywnych odległości między przejściami muszą mieścić się
 w `BACKGROUND_STABLE_TOLERANCE_CM` — początkowo 15 cm.
 Brak, niezgodność albo wykluczenie danych pozostawia punkt niepotwierdzony.
-Nie wypełniamy luk sąsiednimi odległościami.
+Podczas porównania luka może być uzupełniona tylko wtedy, gdy po obu jej
+stronach znaleziono potwierdzone biny w promieniu 2° i ich odległości różnią
+się najwyżej o 15 cm. Pojedynczy sąsiad ani krawędź głębi nie tworzą tła.
 
-Niepoprawny odczyt z wiarygodnie przypisanym kątem albo wskazanie ruchu
-podczas inicjalizacji wyklucza odpowiedni przedział danego przejścia.
+Niepoprawny odczyt z wiarygodnie przypisanym kątem wyklucza odpowiedni
+przedział danego przejścia. Chwilowe wskazanie ruchu radaru nie wyklucza już
+binu; rozbieżność między dwoma przejściami i niestabilność pomiarów LiDAR-u
+odrzucają ruchomy obiekt.
 Próbki bez wiarygodnej orientacji nie uczą mapy. Przy nawrocie opóźniona
 próbka nie może zostać policzona w przeciwnym przejściu.
 Mapa jest zamykana na końcu drugiego przejścia. Ramka dostarczona już po
@@ -75,11 +79,12 @@ w pobliżu końca przejazdu.
 Ruch zgłaszany radarem nie oznacza identyfikacji konkretnego obiektu
 w wiązce LiDAR-u; stanowi ostrożne ograniczenie uczenia.
 
-`MAP:FROZEN` oznacza zakończenie etapu, a nie kompletność mapy.
-`BG` to liczba potwierdzonych przedziałów, `COVER` ich procent z 181,
-a `READY` oznacza dostępność przynajmniej jednego dostatecznie długiego
-spójnego sektora (domyślnie co najmniej pięć kolejnych przedziałów).
-Każdy kierunek nadal wymaga własnego potwierdzonego tła. Nie wymagamy 181/181.
+`MAP:FROZEN` oznacza zakończenie etapu. `BG` to liczba bezpośrednio
+potwierdzonych przedziałów, `COVER` ich procent z 181. `READY` jest ustawiane,
+gdy co najmniej 145 binów jest potwierdzonych bezpośrednio i wszystkie kąty
+mają tło bezpośrednie albo bezpiecznie interpolowane z obu stron. Wartość
+`READY:0` oznacza, że nie ma jeszcze wiarygodnego tła dla całego zakresu PAN;
+pojedyncze potwierdzone biny nadal mogą być porównywane.
 Mapa jest w statycznej pamięci RAM; reset ją kasuje.
 
 ### Ponowne mapowanie
@@ -98,62 +103,69 @@ na bezpiecznej granicy 0° podczas normalnego SCAN. Żądania podczas trwającej
 inicjalizacji nie rozpoczynają jej od nowa. Nie dodano przycisku ani komendy UART.
 Przy zatrzaśniętej awarii napędu żądanie nie uruchamia silników.
 
-## Maszyna stanów i uproszczone VERIFY
+## Maszyna stanów i lokalizacja celu
 
-Po zakończeniu mapowania podejrzenie zmiany względem tła lub wiarygodnego
-ruchu radaru zatrzymuje skanowanie. VERIFY:
+Po zakończeniu mapowania jedynym źródłem wykrycia w SCAN jest LiDAR. Pomiar
+musi różnić się od potwierdzonego tła o co najmniej `BACKGROUND_THRESHOLD_CM`
+(30 cm). Trzy kolejne próbki muszą być spójne: kąt nie może przeskoczyć o więcej
+niż 3°, a odległość o więcej niż 15 cm. Radar C4001 nie wyzwala zatrzymania,
+bo mierzy prędkość radialną i nie wskazuje dokładnego kąta.
 
-1. Utrzymuje zapisany kąt i kierunek skanowania.
-2. Czeka `SERVO_SETTLE_MS = 200` ms.
-3. Zbiera nowe próbki przez `VERIFY_DURATION_MS = 500` ms.
-4. Sprawdza świeżość, unikalne znaczniki czasu, poprawność i orientację.
-5. Kończy obserwację bez wielokrotnych ponowień VERIFY.
+Po wykryciu PAN zatrzymuje się i w VERIFY czeka na ustabilizowanie serwa.
+Dwa świeże pomiary LiDAR-u różniące się od tła potwierdzają foreground i
+bezpośrednio uruchamiają TRACK. Jeśli potwierdzenie nie nadejdzie w ciągu
+`SERVO_SETTLE_MS + VERIFY_DURATION_MS`, system rozpoczyna LOCALIZE od kąta
+wykrycia zamiast ignorować zdarzenie.
 
-| Wynik w telemetrii | Znaczenie i następny krok |
-| --- | --- |
-| `SEARCH_LIDAR` | Co najmniej dwa nowe, spójne pomiary nadal wykazują zmianę potwierdzonego tła. ACQUIRE zaczyna lokalnie w pobliżu tego kierunku, domyślnie ±8°. |
-| `SEARCH_RADAR` | Co najmniej trzy nowe wskazania nadal potwierdzają obecność i ważną prędkość radialną powyżej progu. ACQUIRE obejmuje szeroki sektor, domyślnie ±50° względem kierunku radaru przy wykryciu. |
-| `NO_CONFIRM` | Zdarzenie nie utrzymało się; powrót do SCAN. |
-| `UNKNOWN` | Dane nie pozwalają potwierdzić zdarzenia; powrót do SCAN z diagnostyką. |
+W TRACK PAN pozostaje nieruchomy na ostatnim kącie, przy którym LiDAR widział
+foreground. Każda nowa próbka z różnicą względem tła zeruje licznik utraty.
+Trzy kolejne próbki bez foreground albo brak świeżej ramki przez 300 ms kończą
+TRACK. Nie ma już automatycznego omiatania ±15° w stanie TRACK.
 
-Przy potwierdzeniu obu źródeł pierwszeństwo ma przeszukanie szerokiego
-sektora radaru. VERIFY potwierdza potrzebę poszukiwania, a nie ruch ani
-tożsamość powierzchni widzianej LiDAR-em. Radar może widzieć poruszającego
-się człowieka, gdy LiDAR patrzy na doniczkę. Podobne odległości nie
-ustanawiają tożsamości celów. Sama obecność w radarze nie oznacza ruchu.
+Po utracie LOCALIZE od razu przeszukuje krótkie odcinki naprzemiennie po obu
+stronach: najpierw 4° w preferowanym kierunku, potem 4° w przeciwnym, następnie
+8°/8° i tak dalej do 30°. Dzięki temu przy błędnym pierwszym kierunku nie
+przejeżdża całego zakresu, zanim sprawdzi drugą stronę. Dwa spójne pomiary
+foreground zebrane w ruchu zatrzymują PAN na zmierzonym kącie i przywracają
+TRACK. Dopiero po bezskutecznym sprawdzeniu obu stron system przechodzi do LOST,
+a po rozszerzonym przeszukiwaniu wraca do SCAN.
 
-Po powrocie do zapisanego kąta i stabilizacji skanowanie kontynuuje
-zapisany kierunek bez nadrabiania pauzy skokiem położenia. Pauza wydłuża
-czas całego przejścia, lecz nie zmienia zadanej prędkości ruchu.
-`EVENT_COOLDOWN_MS` i `LIDAR_REPEAT_SUPPRESSION_MS` ograniczają ponowne
-zatrzymywanie na tym samym niezmiennym wykryciu.
+Preferowany kierunek pochodzi z ostatniej zmiany kąta celu, a gdy jest dostępna
+co najmniej piątka zaakceptowanych obserwacji — może go wesprzeć znak prędkości
+kątowej filtru. Przy pierwszej detekcji kierunek początkowy wynika z kierunku
+bieżącego przejścia skanu. Filtr nie przesuwa wieży podczas zatrzymania na celu.
 
 ```mermaid
 stateDiagram-v2
     [*] --> SCAN
     SCAN --> SCAN: dojazd / pierwszy skan / drugi skan / mapa zamrożona
-    SCAN --> VERIFY: dopiero po mapowaniu; zmiana tła lub ruch radaru
-    VERIFY --> ACQUIRE: SEARCH_LIDAR lub SEARCH_RADAR
-    VERIFY --> SCAN: NO_CONFIRM lub UNKNOWN
-    ACQUIRE --> TRACK: spójne obserwacje i przemieszczenie
-    ACQUIRE --> SCAN: limit 12 s
-    TRACK --> LOST: brak obserwacji przez 2,5 s
-    LOST --> TRACK: potwierdzone odzyskanie
+    SCAN --> VERIFY: po mapowaniu; 3 spójne pomiary LiDAR z foreground
+    VERIFY --> TRACK: 2 świeże pomiary LiDAR z foreground
+    VERIFY --> LOCALIZE: brak potwierdzenia po stabilizacji i timeout
+    TRACK --> LOCALIZE: 3 próbki bez foreground albo LiDAR nieświeży >300 ms
+    LOCALIZE --> TRACK: ponowne wykrycie foreground podczas przeszukiwania
+    LOCALIZE --> LOST: wyczerpanie obu stron do 30°
+    LOST --> TRACK: 3 spójne pomiary foreground
     LOST --> SCAN: wyczerpanie sektorów
 ```
 
 ## Lokalizacja, TRACK i filtr Kalmana
 
-ACQUIRE kojarzy kandydatów z lokalnych przejść LiDAR-u, zachowuje bramki
-odległości i kąta oraz wymaga kilku spójnych obserwacji z różnych przejazdów
-i przesłanek przemieszczenia. Sam nowy nieruchomy obiekt nie powinien
-uruchomić TRACK. Sektor jest ograniczony do 0–180°, prędkość ruchu serwa
-pozostaje ograniczona, a lokalizacja ma limit 12 s.
+TRACK oznacza zatrzymanie PAN i sprawdzanie LiDAR-em, czy foreground nadal
+znajduje się na wiązce. Po utracie system sprawdza rosnące przesunięcia po obu
+stronach, naprzemiennie co 4°. Oznacza to śledzenie przez
+zatrzymaj–sprawdź–szukaj–zatrzymaj; nie jest to ciągłe podążanie za osobą podczas
+nieprzerwanego ruchu.
 
-TRACK zachowuje lokalne skanowanie ±8°. Kalman nie zastępuje poszukiwania:
-jednopunktowy TFmini-S nie wskazuje, po której stronie wiązki odszedł cel.
-Filtr otrzymuje zaakceptowane kąty obserwacji LiDAR-u, nie bezpośrednio PWM
-i nie fikcyjny azymut radaru.
+Filtr Kalmana estymuje kąt i prędkość kątową z zaakceptowanych obserwacji.
+Kierunek filtru jest brany pod uwagę dopiero po `TRACK_FILTER_MIN_OBSERVATIONS`
+(5) obserwacjach. Gdy PAN stoi, powtarzane odczyty z jednego kąta nie niosą
+informacji o ruchu kątowym, więc estymata nie steruje ruchem w TRACK.
+
+Dopiero po wyczerpaniu tej lokalnej ścieżki system przechodzi do LOST i
+przeszukuje kolejno ±8°, ±15° oraz ±30°, po 4 s na etap. Jeśli nadal nie
+odzyska celu w ciągu 12 s, wraca do SCAN. Kąt celu jest liczony z pomiarów
+LiDAR-u, a filtr Kalmana estymuje jego dalszy ruch między pomiarami.
 
 `kalman_filter.c` implementuje liniowy model stałej prędkości kątowej:
 
@@ -192,10 +204,6 @@ kąt nie ucieka dalej, a niepewność wzrasta. Zwykła korekta nową obserwacją
 uwzględnia rzeczywisty odstęp czasu; LOST stosuje ograniczone podtrzymanie
 prognozy. Brak danych nie jest nowym pomiarem celu.
 
-Po 2,5 s bez obserwacji LOST przeszukuje kolejno ±8°, ±15° i ±30°,
-po 4 s na etap. Ponowne zgodne obserwacje mogą odzyskać TRACK.
-Po wyczerpaniu czasu następuje kontrolowany powrót do SCAN.
-
 Obecny konserwatywny algorytm nadal wymaga potwierdzonego tła w obserwowanym
 sektorze. Niedostateczne pokrycie może uniemożliwić lokalizację mimo
 sygnału radaru. Nie ma gwarancji tożsamości dwóch nakładających się celów.
@@ -219,12 +227,13 @@ Podsumowanie jest wysyłane jako dwa składniki co 1 s:
   `COVER`, `READY`, `HERE`, `BG_CM`, `CONF`, `FAULT`,
   ostatni wynik `VERIFY`, numer `VERIFY_N`, źródło `SRC`,
   kąty zadane PAN/TILT i kierunek skanowania.
-- Druga linia `[TRACKING]`: `CAND`/`CAND_ANG`, `TARGET`/`ANG`/`DIST`,
-  `RANGE`, przypisanie orientacji `ASSOC` oraz parametry filtru:
+- Druga linia `[TRACKING]`: `TARGET`/`ANG`/`DIST`, `RANGE`, przypisanie
+  orientacji `ASSOC` oraz parametry filtru:
   `KF_VALID`, `KF_ANGLE`, `KF_OMEGA` [deg/s], `PRED`,
   `EST_SD` i `PRED_SD` [deg]. SD oznacza odchylenie standardowe, nie wariancję.
   Ujemna prędkość, także -0,5°/s, zachowuje znak. `KF_VALID:0` oznacza
-  brak użytecznej estymacji, a `TARGET:0` brak aktualnie potwierdzonego śledzenia.
+  brak użytecznej estymacji. `TARGET`/`ANG`/`DIST` opisują wyłącznie
+  potwierdzony cel; kąt kandydata nie jest wysyłany ani zapisywany w tabeli MATLAB-a.
 
 Przydatne liczniki: `BAD` — błędne lub przerwane ramki parsera,
 `DROP_B` — utracone bajty transportu, `MB_SKIP` — poprawne ramki zastąpione
@@ -234,11 +243,13 @@ dokładnej liczby brakujących ramek na przewodzie.
 `ERR`, `REARM`, `CFG` dotyczą UART, wznawiania odbioru i transmisji
 konfiguracji radaru; odpowiedź Done nie jest potwierdzana.
 
-Zdarzenia `[FSM]`, `[VERIFY]`, `[MAPPING]`, `[CANDIDATE]` i `[TARGET]`
+Zdarzenia `[FSM]`, `[VERIFY]`, `[MAPPING]` i `[TARGET]`
 mają znaczniki `t` [ms] i numer `seq`. `PREVIOUS_MS` mierzy czas
-poprzedniego stanu. `TRIGGER`/`SRC` rozróżnia LIDAR, RADAR i oba źródła;
-`RESULT` podaje wynik uproszczonej weryfikacji. Przejścia TRACK → LOST
-i LOST → TRACK są dodatkowo oznaczone TARGET_LOST / TARGET_RECOVERED.
+poprzedniego stanu. `TRIGGER`/`SRC` opisuje źródło zdarzenia; obecnie tylko
+LiDAR może uruchomić VERIFY. `RESULT` podaje wynik weryfikacji. TRACK → LOCALIZE oznacza
+rozpoczęcie szukania od ostatniego kąta (`TARGET_SEARCH`), a LOCALIZE → LOST
+oznacza wyczerpanie lokalnego zakresu (`TARGET_LOST`). Odzyskanie TRACK z
+LOCALIZE lub LOST jest oznaczane `TARGET_RECOVERED`.
 
 TowerTask publikuje zdarzenia do kolejki bez oczekiwania. USART2 obsługuje
 wyłącznie defaultTask. Bufory linii mają 800 i 512 bajtów; maksymalny czas
@@ -258,12 +269,13 @@ Kąty `*_TENTHS` mają jednostkę 0,1°.
 | Grupa | Parametry początkowe / nazwy |
 | --- | --- |
 | Mechanika | `PAN_PWM_*`, `TILT_PWM_*`, `TILT_START_DEG_TENTHS`, `TILT_ENABLE` |
-| Ruch | `SCAN_HALF_CYCLE_MS=8000`, `CONTROL_PERIOD_MS=20`, `PAN_MAX_SPEED_TENTHS_S`, `SEARCH_SPEED_TENTHS_S` |
+| Ruch | `SCAN_HALF_CYCLE_MS=8000`, `CONTROL_PERIOD_MS=20`, `PAN_MAX_SPEED_TENTHS_S`, `SEARCH_SPEED_TENTHS_S=360` (36°/s), `TRACK_FILTER_MIN_OBSERVATIONS=5` |
+| LOCALIZE | naprzemienne kroki ±4°, rosnące do `LOCALIZE_SEARCH_RANGE_TENTHS=300` (30°); `LOCALIZE_DIRECTION_MIN_TENTHS_S=5` |
 | Opóźnienia i orientacja | `SERVO_SETTLE_MS=200`, `SERVO_LAG_MS`, `LIDAR_TRANSPORT_DELAY_MS`, `RADAR_TRANSPORT_DELAY_MS`, `ANGLE_UNCERTAINTY_TENTHS` |
-| Mapa | `BACKGROUND_CONFIRM_PASSES=2`, `BACKGROUND_STABLE_TOLERANCE_CM=15`, `BACKGROUND_THRESHOLD_CM=30`, `BACKGROUND_READY_MIN_BINS` |
-| VERIFY | `VERIFY_DURATION_MS=500`, `VERIFY_MIN_LIDAR_SAMPLES=2`, `VERIFY_MIN_RADAR_SAMPLES=3`, `VERIFY_LIDAR_COHERENCE_CM`, `RADAR_MOTION_MIN_CMS` |
-| Ograniczenie powtórzeń | `EVENT_COOLDOWN_MS`, `LIDAR_REPEAT_SUPPRESSION_MS` |
-| Śledzenie i utrata | `TARGET_CONFIRM_PASSES`, `TARGET_ASSOCIATION_*`, `TARGET_STEERING_LEAD_MS=150`, `TARGET_PREDICTION_HORIZON_MS=500`, `TRACK_LOST_MS=2500`, `LOST_STAGE_MS=4000`, `LOST_SEARCH_RANGE_*_TENTHS` |
+| Mapa | `BACKGROUND_CONFIRM_PASSES=2`, `BACKGROUND_STABLE_TOLERANCE_CM=15`, `BACKGROUND_THRESHOLD_CM=30`, `BACKGROUND_READY_MIN_BINS=145` |
+| VERIFY | `VERIFY_DURATION_MS=500`, `VERIFY_MIN_LIDAR_SAMPLES=2`, `LOCALIZE_MIN_LIDAR_SAMPLES=2`, `VERIFY_LIDAR_COHERENCE_CM=15` |
+| Ograniczenie powtórzeń | `EVENT_COOLDOWN_MS` |
+| Śledzenie i utrata | `TRACK_LOST_SAMPLES=3`, `TRACK_SENSOR_STALE_MS=300`, `TARGET_ASSOCIATION_*`, `LOST_STAGE_MS=4000`, `LOST_SEARCH_RANGE_*_TENTHS` |
 | Kalman Q/R | `KALMAN_ACCEL_VARIANCE=25` [(deg/s²)²], `KALMAN_MEASUREMENT_VARIANCE=4` [deg²] |
 | Początkowa P | `KALMAN_INITIAL_ANGLE_VARIANCE=4` [deg²], `KALMAN_INITIAL_RATE_VARIANCE=400` [(deg/s)²] |
 | Kalman: zabezpieczenia | `KALMAN_INNOVATION_GATE_SIGMA=3`, `KALMAN_MAX_COVARIANCE`, `KALMAN_HOLD_ANGLE_VARIANCE_RATE`, `KALMAN_HOLD_RATE_VARIANCE_RATE` |
@@ -274,11 +286,14 @@ dokładnością prototypu. Wszystkie wartości Q/R/P i progi detekcji wymagają
 strojenia eksperymentalnego. Przy pracy bez drugiego serwa ustaw
 `TILT_ENABLE=0` przed kompilacją.
 
+Radar zgłasza `Obiekt:1`, gdy widzi odbicie w swoim polu widzenia. W tej wersji
+radar nie inicjuje przejścia do VERIFY ani nie wyznacza azymutu celu. O wykryciu
+i utracie decyduje zmiana odległości LiDAR-u względem mapy.
+
 ## Testy logiki i próby sprzętowe
 
-Testy korzystają z rzeczywistych modułów C, obejmując mapowanie dwóch
-przejść, spójność i zamrożenie mapy, uproszczone VERIFY, kojarzenie kandydatów,
-filtr Kalmana, utratę danych i powrót do skanowania.
+Logika obejmuje mapowanie dwóch przejść, spójność i zamrożenie mapy, VERIFY,
+bezpośrednie zainicjowanie TRACK, filtr Kalmana, utratę danych i powrót do skanowania.
 Uruchomienie lokalnego środowiska z Unicorn:
 
 ```powershell

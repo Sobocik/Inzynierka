@@ -5,9 +5,9 @@
 #include <stdint.h>
 #include "kalman_filter.h"
 
-/* One observation is the centroid of one local search leg, NOT one beam frame.
- * evidence must be LiDAR-supported motion / a confirmed background difference;
- * radar motion alone does not establish an angular target association.
+/* A search observation is the centroid of one local LiDAR leg, not one beam frame.
+ * Initial verified radar measurements may seed an approximate bearing; later
+ * LiDAR observations refine it using the confirmed background map.
  */
 typedef struct {
     uint16_t angle_tenths;
@@ -25,7 +25,7 @@ typedef struct {
     uint32_t last_pass_id;
     int16_t angular_velocity_tenths_s;
     int16_t radial_velocity_cm_s;
-    uint8_t confirmations;
+    uint8_t confirmations, accepted_observations;
     bool has_sample;
     bool confirmed;
     bool reacquiring;
@@ -43,6 +43,11 @@ typedef struct {
 } TargetEstimate_t;
 
 void TargetTracking_Reset(TargetTracker_t *tracker);
+/* Seed tracking from one stabilized, verified sensor measurement. */
+bool TargetTracking_Seed(TargetTracker_t *tracker,
+                         const TargetObservation_t *observation,
+                         uint32_t now_ms, int16_t radial_velocity_cm_s,
+                         bool radial_velocity_valid);
 /* True only when this observation was accepted and the candidate is confirmed.
  * A false result may mean a pending candidate or a rejected observation.
  * last_received_ms changes only when an observation is accepted.

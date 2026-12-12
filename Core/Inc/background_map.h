@@ -35,8 +35,7 @@ void BackgroundMap_Init(BackgroundMap_t *map);
 void BackgroundMap_Observe(BackgroundMap_t *map, uint16_t angle_tenths,
                            uint16_t distance_cm, uint32_t pass_id,
                            bool allow_learning);
-/* Exclude an oriented bin from confirmation if any known-invalid or
- * radar-contaminated evidence occurred there in either initial leg.
+/* Exclude an oriented bin from confirmation when its LiDAR sample is invalid.
  * Unknown orientation must never be converted into an arbitrary bin.
  */
 void BackgroundMap_Exclude(BackgroundMap_t *map, uint16_t angle_tenths, uint32_t pass_id);
@@ -49,7 +48,8 @@ bool BackgroundMap_Get(const BackgroundMap_t *map, uint16_t angle_tenths,
 bool BackgroundMap_IsChange(const BackgroundMap_t *map, uint16_t angle_tenths,
                              uint16_t distance_cm);
 uint16_t BackgroundMap_ConfirmedCount(const BackgroundMap_t *map);
-/* A usable contiguous sector is sufficient; missing other bins are allowed. */
+/* Ready means all 181 angles have direct or safe bilateral background data,
+ * with the configured minimum number of directly confirmed bins. */
 bool BackgroundMap_IsReady(const BackgroundMap_t *map);
 
 #endif

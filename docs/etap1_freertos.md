@@ -15,7 +15,7 @@ Zadania powstają w `MX_FREERTOS_Init()` w `Core/Src/freertos.c`.
 | --- | --- | --- | --- |
 | `TFminiTask` | Normal | 2048 B | Czeka na bajty USART1, składa i ocenia ramki LiDAR-u. |
 | `C4001Task` | Normal | 2048 B | Konfiguruje radar, czeka na bajty UART4 i parsuje linie. |
-| `TowerTask` | Normal | 2048 B | Maszyna SCAN–VERIFY–ACQUIRE–TRACK–LOST i PAN–TILT, aktualizacja co 20 ms. |
+| `TowerTask` | Normal | 2048 B | Maszyna SCAN–VERIFY–LOCALIZE–TRACK–LOST i PAN–TILT, aktualizacja co 20 ms. |
 | `defaultTask` / `StartDefaultTask` | BelowNormal | 2048 B | Telemetria i LED, harmonogram co 1000 ms. |
 
 Okres wydruków ustawia `TELEMETRY_PERIOD_MS` w `Core/Src/freertos.c`.

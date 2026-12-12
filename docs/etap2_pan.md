@@ -1,7 +1,7 @@
 ﻿# Etap 2: maszyna stanów i skanowanie PAN
 
 Ten dokument opisuje wcześniejszy etap samego skanowania. Aktualny program
-SCAN–VERIFY–ACQUIRE–TRACK–LOST, konfigurację i testy opisuje
+SCAN–VERIFY–LOCALIZE–TRACK–LOST, konfigurację i testy opisuje
 [instrukcja uruchomienia](uruchomienie_systemu.md).
 
 Serwo MG90S jest podłączone do **PB6 / TIM4 CH1**. Masa zasilacza serwa

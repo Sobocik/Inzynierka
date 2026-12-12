@@ -20,6 +20,35 @@ static uint16_t Bin(uint16_t angle_tenths)
     return (uint16_t)((angle_tenths + 5U) / 10U);
 }
 
+static bool BackgroundAtAngle(const BackgroundMap_t *map, uint16_t angle_tenths,
+                              BackgroundPoint *point)
+{
+    uint16_t center = Bin(angle_tenths);
+    if (BackgroundMap_Get(map, angle_tenths, point)) return true;
+
+    /* The 1-degree map is sampled by a moving sensor and can contain gaps.
+     * Interpolate only when confirmed bins on both sides agree; a lone neighbor
+     * can turn an unmapped wall edge into a false foreground target.
+     */
+    uint16_t radius = (uint16_t)((ANGLE_UNCERTAINTY_TENTHS + 9U) / 10U);
+    for (uint16_t offset = 1U; offset <= radius; ++offset) {
+        BackgroundPoint left = {0}, right = {0};
+        bool have_left = center >= offset &&
+            BackgroundMap_Get(map, (uint16_t)((center - offset) * 10U), &left);
+        bool have_right = center + offset < BACKGROUND_BINS &&
+            BackgroundMap_Get(map, (uint16_t)((center + offset) * 10U), &right);
+        if (have_left && have_right) {
+            if (Difference(left.distance_cm, right.distance_cm) > BACKGROUND_STABLE_TOLERANCE_CM)
+                return false;
+            point->distance_cm = (uint16_t)(((uint32_t)left.distance_cm +
+                                              right.distance_cm + 1U) / 2U);
+            point->valid = true;
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool Usable(const BackgroundPass *pass)
 {
     return pass->samples != 0U && !pass->excluded &&
@@ -127,23 +156,14 @@ bool BackgroundMap_IsChange(const BackgroundMap_t *map, uint16_t angle_tenths,
 {
     BackgroundPoint point;
     if (distance_cm < TFMINI_MIN_DISTANCE_CM || distance_cm > TFMINI_MAX_DISTANCE_CM ||
-        !BackgroundMap_Get(map, angle_tenths, &point) ||
+        !BackgroundAtAngle(map, angle_tenths, &point) ||
         Difference(point.distance_cm, distance_cm) < BACKGROUND_THRESHOLD_CM) {
         return false;
     }
-    uint32_t bin = Bin(angle_tenths);
-    const uint32_t radius = (ANGLE_UNCERTAINTY_TENTHS + 9U) / 10U;
-    uint32_t first = bin > radius ? bin - radius : 0U;
-    uint32_t last = bin + radius < BACKGROUND_BINS ? bin + radius : BACKGROUND_BINS - 1U;
-    /* A nearby static depth edge may explain a difference while the servo is
-     * moving. Missing neighbors also mean insufficient angular evidence.
+    /* A narrow foreground object need not cover every adjacent 1-degree bin.
+     * The point already maps the measured bearing; requiring a full neighborhood
+     * rejects people near coverage gaps and at depth edges.
      */
-    for (uint32_t i = first; i <= last; ++i) {
-        if (!map->points[i].valid ||
-            Difference(map->points[i].distance_cm, distance_cm) < BACKGROUND_THRESHOLD_CM) {
-            return false;
-        }
-    }
     return true;
 }
 
@@ -155,14 +175,9 @@ uint16_t BackgroundMap_ConfirmedCount(const BackgroundMap_t *map)
 bool BackgroundMap_IsReady(const BackgroundMap_t *map)
 {
     if (map == NULL || !map->frozen) return false;
-    const uint32_t uncertainty_bins = 2U * ((ANGLE_UNCERTAINTY_TENTHS + 9U) / 10U) + 1U;
-    const uint32_t needed = uncertainty_bins > BACKGROUND_READY_MIN_BINS ?
-                            uncertainty_bins : BACKGROUND_READY_MIN_BINS;
-    if (map->confirmed_count < needed) return false;
-    uint32_t run = 0U;
     for (uint32_t bin = 0U; bin < BACKGROUND_BINS; ++bin) {
-        run = map->points[bin].valid ? run + 1U : 0U;
-        if (run >= needed) return true;
+        BackgroundPoint point = {0};
+        if (!BackgroundAtAngle(map, (uint16_t)(bin * 10U), &point)) return false;
     }
-    return false;
+    return map->confirmed_count >= BACKGROUND_READY_MIN_BINS;
 }

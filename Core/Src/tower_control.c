@@ -40,8 +40,6 @@ static void PublishChanges(const SystemStatus *before, const SystemStatus *after
                      now - *state_entered_ms, 0U);
         *state_entered_ms = now;
     }
-    if (before->candidate_valid != after->candidate_valid)
-        PublishEvent(TOWER_EVENT_CANDIDATE, after, now, before->state, 0U, 0U);
     if (before->target_valid != after->target_valid)
         PublishEvent(TOWER_EVENT_TARGET, after, now, before->state, 0U, 0U);
     if (before->map_phase != after->map_phase ||
