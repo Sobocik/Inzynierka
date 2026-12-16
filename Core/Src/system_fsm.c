@@ -29,31 +29,44 @@ static uint32_t ServoTravelMs(uint16_t from, uint16_t to)
     return (distance * 1000U + PAN_MAX_SPEED_TENTHS_S - 1U) /
            PAN_MAX_SPEED_TENTHS_S;
 }
-static const uint16_t tilt_levels[TILT_LEVEL_COUNT] = TILT_LEVELS_TENTHS;
-_Static_assert(TILT_LEVEL_COUNT >= 1U && TILT_LEVEL_COUNT <= 8U,
-               "TILT_LEVEL_COUNT must be 1..8");
-_Static_assert(sizeof((const uint16_t[])TILT_LEVELS_TENTHS) ==
-               TILT_LEVEL_COUNT * sizeof(uint16_t),
-               "TILT_LEVELS_TENTHS must list TILT_LEVEL_COUNT angles");
+_Static_assert(TILT_ROW_COUNT >= 1U && TILT_ROW_COUNT <= 32U,
+               "TILT_ROW_COUNT must be 1..32 (rows_mapped bit mask)");
+_Static_assert(TILT_PATROL_ROW < TILT_ROW_COUNT, "Patrol row outside the matrix");
+_Static_assert(TILT_ROW_FIRST_TENTHS + (TILT_ROW_COUNT - 1U) * TILT_ROW_STEP_TENTHS <= 900U,
+               "TILT rows outside the nominal TILT range");
 
-static uint16_t LevelTilt(uint8_t level) { return tilt_levels[level]; }
-/* Map row of the TILT level in use now. */
-static BackgroundMap_t *Map(SystemFsm *f) { return &f->background[f->level]; }
-/* k-th other level to probe around origin (k = 1..), nearest first:
- * origin+1, origin-1, origin+2, origin-2, ... */
-static bool ProbeLevel(uint8_t origin, uint8_t k, uint8_t *level)
+static uint16_t LevelTilt(uint8_t level)
+{
+    return (uint16_t)(TILT_ROW_FIRST_TENTHS + level * TILT_ROW_STEP_TENTHS);
+}
+/* Working map of the TILT row in use. */
+static BackgroundMap_t *Map(SystemFsm *f) { return &f->background; }
+static bool RowMapped(const SystemFsm *f, uint8_t level)
+{
+    return (f->rows_mapped >> level) & 1U;
+}
+/* Selects the TILT row in use and loads its map row into the working map. */
+static void SetLevel(SystemFsm *f, uint8_t level)
+{
+    if (level == f->level) return;
+    f->level = level;
+    if (RowMapped(f, level)) BackgroundMap_Unpack(&f->background, f->rows[level]);
+    else BackgroundMap_Init(&f->background);
+}
+/* k-th other row around origin (k = 1..), nearest first:
+ * origin+1, origin-1, origin+2, origin-2, ... up to max_distance rows. */
+static bool ProbeLevel(uint8_t origin, uint8_t k, uint8_t max_distance, uint8_t *level)
 {
     uint8_t found = 0U;
-    for (int32_t distance = 1; distance < (int32_t)TILT_LEVEL_COUNT; ++distance) {
+    for (int32_t distance = 1; distance <= (int32_t)max_distance; ++distance) {
         for (int32_t sign = 1; sign >= -1; sign -= 2) {
             int32_t candidate = (int32_t)origin + sign * distance;
-            if (candidate < 0 || candidate >= (int32_t)TILT_LEVEL_COUNT) continue;
+            if (candidate < 0 || candidate >= (int32_t)TILT_ROW_COUNT) continue;
             if (++found == k) { *level = (uint8_t)candidate; return true; }
         }
     }
     return false;
 }
-
 static void MoveTiltToward(SystemFsm *f, uint16_t target, uint32_t dt)
 {
     if (dt > CONTROL_PERIOD_MS * 2U) dt = CONTROL_PERIOD_MS * 2U;
@@ -138,7 +151,7 @@ static int8_t TargetSearchDirection(const SystemFsm *f)
 static void ResumeScan(SystemFsm *f, uint32_t now)
 {
     f->suppression_active = false;
-    f->level = f->scan_level;
+    SetLevel(f, f->scan_level);
     Enter(f, SYSTEM_SCAN, now);
     f->resume_pending = true;
     f->arrived = false;
@@ -223,11 +236,22 @@ void SystemFsm_RequestBackgroundRemap(SystemFsm *f)
     }
 }
 
+/* With several TILT rows every row is mapped in one PAN leg (zigzag through
+ * the rows); a single row keeps the original two-leg confirmation. */
+#define MAP_LEGS (TILT_ROW_COUNT > 1U ? 1U : 2U)
+
+static uint32_t LegStart(const ScanMotion *scan)
+{
+    return scan->motion_started_ms +
+        (scan->phase == TOWER_SCAN_BACKWARD ? SCAN_HALF_CYCLE_MS : 0U);
+}
+
 static void BeginMapping(SystemFsm *f)
 {
     BackgroundMap_Init(Map(f));
-    f->map_started_ms = f->scan.motion_started_ms;
+    f->map_started_ms = MAP_LEGS == 1U ? LegStart(&f->scan) : f->scan.motion_started_ms;
     f->status.map_phase = MAP_FIRST_SWEEP;
+    f->map_radar_motion = false;
     f->remap_requested = false;
     f->suppression_active = false;
     f->changed_count = 0U;
@@ -241,12 +265,12 @@ static void BeginMapping(SystemFsm *f)
 static void MapInitialSweeps(SystemFsm *f, const SystemInputs *in, uint32_t now,
                             bool new_lidar, bool lidar_ok)
 {
-    const uint32_t cycle_ms = 2U * SCAN_HALF_CYCLE_MS;
+    const uint32_t map_ms = MAP_LEGS * SCAN_HALF_CYCLE_MS;
     const SystemLidar *lidar = &in->lidar;
     uint32_t sample_offset = LidarCommandTime(lidar) - f->map_started_ms;
     if (new_lidar && lidar->orientation_valid && lidar->angle_tenths <= 1800U &&
         AbsDiff(lidar->tilt_tenths, LevelTilt(f->level)) <= ANGLE_UNCERTAINTY_TENTHS &&
-        sample_offset < cycle_ms &&
+        sample_offset < map_ms &&
         (uint32_t)(now - lidar->received_ms) <= LIDAR_MAX_AGE_MS) {
         /* Samples delivered after the reversal still belong to their original
          * pass. Two-leg range consistency rejects moving clutter at freeze. */
@@ -260,10 +284,15 @@ static void MapInitialSweeps(SystemFsm *f, const SystemInputs *in, uint32_t now,
                                   lidar->distance_cm, pass, true);
         }
     }
+    /* Radar motion during a row's leg may have put a person into that row. */
+    if (f->radar_motion_count >= RADAR_MOTION_CONFIRM_SAMPLES) f->map_radar_motion = true;
 
     uint32_t elapsed = now - f->map_started_ms;
-    if (elapsed >= cycle_ms) {
-        BackgroundMap_Freeze(Map(f));
+    if (elapsed >= map_ms) {
+        if (MAP_LEGS == 1U) BackgroundMap_FreezeSingle(Map(f));
+        else BackgroundMap_Freeze(Map(f));
+        BackgroundMap_Pack(Map(f), f->rows[f->level]);
+        f->rows_mapped |= 1UL << f->level;
         f->status.map_phase = MAP_FROZEN;
     } else if (elapsed >= SCAN_HALF_CYCLE_MS) {
         f->status.map_phase = MAP_SECOND_SWEEP;
@@ -290,12 +319,81 @@ void SystemFsm_Init(SystemFsm *f, uint32_t now)
     f->status.pan_tenths = PulseAngle(PAN_PWM_CENTER_US);
     f->status.tilt_tenths = LevelTilt(0U);
     f->tilt_goal_tenths = LevelTilt(0U);
+    f->scan_level = 0U; f->level = 0U;
     f->tilt_arrived = true; f->tilt_arrived_ms = now - SERVO_SETTLE_MS;
     f->last_update_ms = now; f->entered_ms = now;
     ScanMotion_Init(&f->scan, now);
-    for (uint8_t level = 0U; level < TILT_LEVEL_COUNT; ++level)
-        BackgroundMap_Init(&f->background[level]);
+    BackgroundMap_Init(&f->background);
     TargetTracking_Reset(&f->target);
+}
+/* Moves the scan to another TILT row: PAN waits at the end of its leg. */
+static void ScanToRow(SystemFsm *f, uint8_t level, uint32_t now)
+{
+    if (level == f->level) return;
+    ScanMotion_Pause(&f->scan, now);
+    f->scan_level = level;
+    SetLevel(f, level);
+    f->level_change_pending = true;
+}
+/* Called at the end of every PAN leg (zigzag) with several TILT rows, or of
+ * every cycle with one row. Chooses the row of the next leg:
+ *  - mapping: rows 0, 1, ... TILT_ROW_COUNT-1, then the patrol row,
+ *  - patrol: the middle row, as long as the radar sees no motion,
+ *  - radar search: the other rows, nearest first, one leg each.
+ * Returns true if the scan was paused for a TILT move. */
+static bool ScanRowDone(SystemFsm *f, const SystemInputs *in, uint32_t now,
+                        bool new_lidar, bool lidar_ok)
+{
+    f->changed_count = 0U;
+    if (f->status.map_phase != MAP_FROZEN) {
+        MapInitialSweeps(f, in, now, new_lidar, lidar_ok); /* freezes the row */
+        if (f->map_radar_motion && f->map_retries < TILT_MAP_MAX_RETRIES) {
+            /* Map the same row again in the next leg. */
+            f->rows_mapped &= ~(1UL << f->level);
+            f->map_retries++;
+            BeginMapping(f);
+            return false;
+        }
+        f->map_retries = 0U;
+    }
+    if (f->status.map_phase == MAP_FROZEN && f->background.frozen &&
+        !RowMapped(f, f->level)) {
+        /* Working map frozen elsewhere: store it in the matrix. */
+        BackgroundMap_Pack(&f->background, f->rows[f->level]);
+        f->rows_mapped |= 1UL << f->level;
+    }
+    if (f->remap_requested) {
+        f->rows_mapped = 0U;
+        f->remap_requested = false;
+        f->radar_search_index = 0U;
+        if (f->level == 0U) { BeginMapping(f); return false; }
+        ScanToRow(f, 0U, now);
+        return true;
+    }
+    for (uint8_t level = 0U; level < TILT_ROW_COUNT; ++level) {
+        if (!RowMapped(f, level)) {
+            if (level == f->level) { BeginMapping(f); return false; }
+            ScanToRow(f, level, now);
+            return true;
+        }
+    }
+    if (TILT_ROW_COUNT == 1U) return false;
+    /* All rows mapped: patrol the middle row, or search with the radar. */
+    bool radar_active = f->radar_motion_ms != 0U &&
+        (uint32_t)(now - f->radar_motion_ms) < RADAR_SEARCH_HOLD_MS;
+    uint8_t next = TILT_PATROL_ROW;
+    if (radar_active) {
+        f->radar_search_index++;
+        if (!ProbeLevel(TILT_PATROL_ROW, f->radar_search_index, TILT_ROW_COUNT, &next)) {
+            f->radar_search_index = 0U; /* all rows searched: start again */
+            next = TILT_PATROL_ROW;
+        }
+    } else {
+        f->radar_search_index = 0U;
+    }
+    if (next == f->level) return false;
+    ScanToRow(f, next, now);
+    return true;
 }
 static void Scan(SystemFsm *f, const SystemInputs *in, uint32_t now,
                  uint32_t dt, bool new_lidar, bool lidar_ok)
@@ -315,11 +413,11 @@ static void Scan(SystemFsm *f, const SystemInputs *in, uint32_t now,
         return;
     }
     if (f->level_change_pending) {
-        /* PAN waits at 0 degrees while TILT moves to the next level. */
+        /* PAN waits at the end of its leg while TILT moves to the next row. */
         if (!TiltReach(f, LevelTilt(f->level), now, dt)) return;
         ScanMotion_Resume(&f->scan, now);
         f->level_change_pending = false;
-        if (!Map(f)->frozen) BeginMapping(f);
+        if (!RowMapped(f, f->level)) BeginMapping(f);
         else f->status.map_phase = MAP_FROZEN;
     }
     TowerControl_ScanPhase_t previous_phase = f->scan.phase;
@@ -328,24 +426,12 @@ static void Scan(SystemFsm *f, const SystemInputs *in, uint32_t now,
     f->status.pan_tenths = PulseAngle(f->scan.pulse_us);
     if (f->scan.phase == TOWER_SCAN_POSITIONING_START) return;
     if (f->status.map_phase == MAP_POSITIONING) BeginMapping(f);
-    if (previous_phase == TOWER_SCAN_BACKWARD && f->scan.phase == TOWER_SCAN_FORWARD) {
-        /* A full 0->180->0 cycle at this level is done. */
-        if (f->status.map_phase != MAP_FROZEN)
-            MapInitialSweeps(f, in, now, new_lidar, lidar_ok); /* freezes the row */
-        if (f->remap_requested) {
-            for (uint8_t level = 0U; level < TILT_LEVEL_COUNT; ++level)
-                BackgroundMap_Init(&f->background[level]);
-            f->remap_requested = false;
-        }
-        f->changed_count = 0U;
-        if (TILT_LEVEL_COUNT > 1U) {
-            ScanMotion_Pause(&f->scan, now);
-            f->scan_level = (uint8_t)((f->scan_level + 1U) % TILT_LEVEL_COUNT);
-            f->level = f->scan_level;
-            f->level_change_pending = true;
-            return;
-        }
-        if (!Map(f)->frozen) BeginMapping(f);
+    bool leg_done = previous_phase != TOWER_SCAN_POSITIONING_START &&
+        previous_phase != f->scan.phase;
+    bool cycle_done = previous_phase == TOWER_SCAN_BACKWARD &&
+        f->scan.phase == TOWER_SCAN_FORWARD;
+    if (MAP_LEGS == 1U ? leg_done : cycle_done) {
+        if (ScanRowDone(f, in, now, new_lidar, lidar_ok)) return;
     }
     if (f->status.map_phase != MAP_FROZEN) {
         MapInitialSweeps(f, in, now, new_lidar, lidar_ok);
@@ -354,6 +440,11 @@ static void Scan(SystemFsm *f, const SystemInputs *in, uint32_t now,
     bool scan_sample = lidar_ok && FromCurrentScanPass(&f->scan, &in->lidar, now);
     bool changed = scan_sample && BackgroundMap_IsChange(Map(f),
         in->lidar.angle_tenths, in->lidar.distance_cm);
+    if (changed && f->radar_search_index > 0U && f->radar_search_distance_cm > 0U &&
+        AbsDiff(in->lidar.distance_cm, f->radar_search_distance_cm) > RADAR_SEARCH_RANGE_CM) {
+        /* Radar search rows: look for the change at the radar's range. */
+        changed = false;
+    }
     if (f->suppression_active && (uint32_t)(now - f->suppression_ms) >= LIDAR_REPEAT_SUPPRESSION_MS) {
         f->suppression_active = false;
     }
@@ -477,16 +568,16 @@ static void LocalizeTilt(SystemFsm *f, const SystemInputs *in, uint32_t now,
     uint16_t bearing = f->localize_goal_tenths;
     MoveToward(f, bearing, dt, SEARCH_SPEED_TENTHS_S);
     uint8_t level;
-    if (!ProbeLevel(f->localize_level, f->tilt_probe_index, &level)) {
-        /* All levels checked: LOST searches at the level of the loss. */
-        f->level = f->localize_level;
+    if (!ProbeLevel(f->localize_level, f->tilt_probe_index, TILT_LOCALIZE_ROWS, &level)) {
+        /* All rows checked: LOST searches at the row of the loss. */
+        SetLevel(f, f->localize_level);
         if (TiltReach(f, LevelTilt(f->level), now, dt) && f->status.pan_tenths == bearing)
             BeginLost(f, now, bearing);
         return;
     }
     /* PAN reaches the bearing first, so the dwell starts at the level. */
     if (f->status.pan_tenths != bearing) return;
-    f->level = level;
+    SetLevel(f, level);
     if (!TiltReach(f, LevelTilt(level), now, dt)) return;
     if (new_lidar) {
         bool hit = lidar_ok &&
@@ -577,7 +668,7 @@ static void Localize(SystemFsm *f, const SystemInputs *in, uint32_t now,
             if (f->localize_offset_tenths >= LOCALIZE_SEARCH_RANGE_TENTHS) {
                 uint16_t center = f->target.has_sample ? f->target.angle_tenths :
                                   f->localize_origin_tenths;
-                if (TILT_LEVEL_COUNT > 1U) {
+                if (TILT_ROW_COUNT > 1U) {
                     f->tilt_probe_index = 1U;
                     f->localize_goal_tenths = LimitAngle(center);
                     f->localize_hits = 0U;
@@ -731,6 +822,12 @@ void SystemFsm_Update(SystemFsm *f, const SystemInputs *in, uint32_t now)
     if (new_lidar) { f->last_lidar_ms = in->lidar.received_ms; f->have_lidar = true; }
     if (new_radar) { f->last_radar_ms = in->radar.received_ms; f->have_radar = true; }
     UpdateRadarMotionEvidence(f, &in->radar, new_radar, radar_ok);
+    if (f->radar_motion_count >= RADAR_MOTION_CONFIRM_SAMPLES &&
+        f->status.map_phase == MAP_FROZEN) {
+        /* Remembered for the radar search through the TILT rows. */
+        f->radar_motion_ms = now != 0U ? now : 1U;
+        f->radar_search_distance_cm = f->radar_motion_distance_cm;
+    }
     f->status.sensor_faults = (uint8_t)((!lidar_ok ? 1U : 0U) | (!radar_ok ? 2U : 0U));
     /* Different ranges may be two different objects: diagnostic only, never
      * force the radar bearing onto the LiDAR beam. */

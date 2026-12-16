@@ -51,8 +51,11 @@ typedef struct {
 typedef struct {
     SystemStatus status;
     ScanMotion scan;
-    /* Background map matrix: one row per TILT level. */
-    BackgroundMap_t background[TILT_LEVEL_COUNT];
+    /* Working map of the TILT row in use (full form). */
+    BackgroundMap_t background;
+    /* Background map matrix: TILT rows x PAN bins, 2 bytes per cell. */
+    uint16_t rows[TILT_ROW_COUNT][BACKGROUND_BINS];
+    uint32_t rows_mapped; /* bit i: row i is mapped */
     ObjectDetection_t verification;
     TargetTracker_t target;
     SystemSearch search;
@@ -73,10 +76,14 @@ typedef struct {
     bool remap_requested, suppression_active;
     bool localize_symmetric, localize_opposite_phase, localize_had_target;
     bool localize_alternating, localize_alternate_phase;
-    /* level: TILT level (map row) in use now; scan_level: level being scanned,
-     * restored after an event. localize_level: level where LOCALIZE started. */
+    /* level: TILT row in use now; scan_level: row being scanned, restored
+     * after an event. localize_level: row where LOCALIZE started. */
     uint8_t level, scan_level, localize_level;
-    uint8_t tilt_probe_index; /* 0 = PAN search, 1.. = other TILT level */
+    uint8_t tilt_probe_index; /* 0 = PAN search, 1.. = other TILT row */
+    uint8_t radar_search_index, map_retries; /* radar_search_index 0 = patrol */
+    uint32_t radar_motion_ms;
+    uint16_t radar_search_distance_cm;
+    bool map_radar_motion;
     uint16_t tilt_goal_tenths;
     uint32_t tilt_slew_fraction, tilt_arrived_ms;
     bool tilt_arrived, level_change_pending;

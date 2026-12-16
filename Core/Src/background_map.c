@@ -162,6 +162,51 @@ void BackgroundMap_Freeze(BackgroundMap_t *map)
     map->frozen = true;
 }
 
+void BackgroundMap_FreezeSingle(BackgroundMap_t *map)
+{
+    if (map == NULL || map->frozen) return;
+    map->confirmed_count = 0U;
+    map->open_count = 0U;
+    for (uint32_t bin = 0U; bin < BACKGROUND_BINS; ++bin) {
+        BackgroundPoint *point = &map->points[bin];
+        point->valid = Usable(&point->passes[0]);
+        point->confidence = point->valid ? 1U : 0U;
+        point->distance_cm = point->valid ? point->passes[0].representative_cm : 0U;
+        if (point->valid) map->confirmed_count++;
+        point->open = !point->valid && Empty(&point->passes[0]);
+        if (point->open) map->open_count++;
+    }
+    map->frozen = true;
+}
+
+void BackgroundMap_Pack(const BackgroundMap_t *map, uint16_t cells[BACKGROUND_BINS])
+{
+    for (uint32_t bin = 0U; bin < BACKGROUND_BINS; ++bin) {
+        const BackgroundPoint *point = &map->points[bin];
+        cells[bin] = !map->frozen ? 0U :
+            point->valid ? point->distance_cm :
+            point->open ? BACKGROUND_CELL_OPEN : 0U;
+    }
+}
+
+void BackgroundMap_Unpack(BackgroundMap_t *map, const uint16_t cells[BACKGROUND_BINS])
+{
+    BackgroundMap_Init(map);
+    for (uint32_t bin = 0U; bin < BACKGROUND_BINS; ++bin) {
+        BackgroundPoint *point = &map->points[bin];
+        if (cells[bin] == BACKGROUND_CELL_OPEN) {
+            point->open = true;
+            map->open_count++;
+        } else if (cells[bin] != 0U) {
+            point->valid = true;
+            point->confidence = 1U;
+            point->distance_cm = cells[bin];
+            map->confirmed_count++;
+        }
+    }
+    map->frozen = true;
+}
+
 bool BackgroundMap_Get(const BackgroundMap_t *map, uint16_t angle_tenths,
                         BackgroundPoint *point)
 {
