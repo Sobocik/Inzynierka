@@ -23,7 +23,7 @@ static SystemInputs Frame(uint32_t now, uint16_t angle, uint16_t lidar_cm,
     SystemInputs input = {
         .lidar = {.received_ms = now, .measurement_ms = now,
             .distance_cm = lidar_cm, .angle_tenths = angle,
-            .has_sample = true, .valid = true, .orientation_valid = true},
+            .tilt_tenths = TILT_START_DEG_TENTHS, .has_sample = true, .valid = true, .orientation_valid = true},
         .radar = {.received_ms = now, .distance_cm = radar_cm, .speed_cms = radar_speed,
             .has_sample = true, .present = true, .distance_valid = true, .speed_valid = true},
     };
@@ -103,7 +103,7 @@ static bool TestStaticPot(void)
     CHECK(system_fixture.status.classification == OBJECT_NO_CONFIRM);
     CHECK(system_fixture.status.state == SYSTEM_SCAN);
     CHECK(!system_fixture.status.target_valid);
-    CHECK(BackgroundMap_ConfirmedCount(&system_fixture.background) == 0U);
+    CHECK(BackgroundMap_ConfirmedCount(&system_fixture.background[0]) == 0U);
     return true;
 }
 
@@ -130,7 +130,7 @@ static bool TestTransverseMotion(void)
     CHECK(system_fixture.status.classification == OBJECT_SEARCH_RADAR);
     CHECK(system_fixture.status.state == SYSTEM_ACQUIRE);
     CHECK(!system_fixture.status.target_valid);
-    CHECK(BackgroundMap_ConfirmedCount(&system_fixture.background) == 0U);
+    CHECK(BackgroundMap_ConfirmedCount(&system_fixture.background[0]) == 0U);
     return true;
 }
 
@@ -147,7 +147,7 @@ static bool TestDataLoss(void)
         CHECK(!system_fixture.status.target_valid);
     }
     CHECK(system_fixture.status.sensor_faults != 0U);
-    CHECK(BackgroundMap_ConfirmedCount(&system_fixture.background) == 0U);
+    CHECK(BackgroundMap_ConfirmedCount(&system_fixture.background[0]) == 0U);
     SystemInputs invalid = Frame(22220U, system_fixture.status.pan_tenths, 0U, 300U, 0);
     invalid.lidar.valid = false;
     SystemFsm_Update(&system_fixture, &invalid, 22220U);
@@ -241,7 +241,7 @@ static bool TestTwoObjects(void)
     CHECK(system_fixture.status.classification == OBJECT_SEARCH_RADAR);
     CHECK(system_fixture.status.state == SYSTEM_ACQUIRE);
     CHECK(!system_fixture.status.target_valid);
-    CHECK(BackgroundMap_ConfirmedCount(&system_fixture.background) == 0U);
+    CHECK(BackgroundMap_ConfirmedCount(&system_fixture.background[0]) == 0U);
     return true;
 }
 
@@ -552,11 +552,11 @@ static bool TestLostRejectsUnrelatedCluster(void)
 
 static void ConfirmFlatBackground(SystemFsm *fsm, uint16_t distance)
 {
-    BackgroundMap_Init(&fsm->background);
+    BackgroundMap_Init(&fsm->background[0]);
     for (uint32_t pass = 1U; pass <= BACKGROUND_CONFIRM_PASSES; ++pass)
         for (uint16_t angle = 0U; angle <= 1800U; angle += 10U)
-            BackgroundMap_Observe(&fsm->background, angle, distance, pass, true);
-    BackgroundMap_Freeze(&fsm->background);
+            BackgroundMap_Observe(&fsm->background[0], angle, distance, pass, true);
+    BackgroundMap_Freeze(&fsm->background[0]);
     fsm->status.map_phase = MAP_FROZEN;
 }
 
@@ -572,7 +572,7 @@ static SystemInputs AssociatedFrame(const MotionHistory *history, uint32_t now,
     input.lidar.measurement_ms = now - LIDAR_TRANSPORT_DELAY_MS;
     input.lidar.orientation_valid = MotionHistory_Get(history,
         input.lidar.measurement_ms - SERVO_LAG_MS - CONTROL_PERIOD_MS,
-        &input.lidar.angle_tenths, &tilt);
+        &input.lidar.angle_tenths, &input.lidar.tilt_tenths);
     input.radar.orientation_valid = MotionHistory_Get(history,
         now - RADAR_TRANSPORT_DELAY_MS - SERVO_LAG_MS - CONTROL_PERIOD_MS,
         &input.radar.angle_tenths, &tilt);
@@ -588,7 +588,7 @@ static bool TestInvalidOrientationExcluded(void)
         SystemFsm_Update(&system_fixture, &input, now);
     }
     BackgroundPoint point;
-    CHECK(!BackgroundMap_Get(&system_fixture.background, 900U, &point));
+    CHECK(!BackgroundMap_Get(&system_fixture.background[0], 900U, &point));
     CHECK(point.confidence == 0U);
     ConfirmFlatBackground(&system_fixture, 600U);
     for (uint32_t now = 4420U; now <= 4800U; now += CONTROL_PERIOD_MS) {
@@ -636,7 +636,7 @@ static bool TestLidarChangeTriggersVerification(void)
     CHECK(system_fixture.status.state == SYSTEM_ACQUIRE && !system_fixture.status.target_valid);
     CHECK(system_fixture.search.min_angle == 820U && system_fixture.search.max_angle == 980U);
     BackgroundPoint point;
-    CHECK(BackgroundMap_Get(&system_fixture.background, 900U, &point));
+    CHECK(BackgroundMap_Get(&system_fixture.background[0], 900U, &point));
     CHECK(point.distance_cm == 600U);
     return true;
 }

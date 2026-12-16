@@ -51,7 +51,8 @@ typedef struct {
 typedef struct {
     SystemStatus status;
     ScanMotion scan;
-    BackgroundMap_t background;
+    /* Background map matrix: one row per TILT level. */
+    BackgroundMap_t background[TILT_LEVEL_COUNT];
     ObjectDetection_t verification;
     TargetTracker_t target;
     SystemSearch search;
@@ -72,11 +73,13 @@ typedef struct {
     bool remap_requested, suppression_active;
     bool localize_symmetric, localize_opposite_phase, localize_had_target;
     bool localize_alternating, localize_alternate_phase;
-    /* TILT probe points (up/down) checked at the origin bearing in LOCALIZE. */
-    uint8_t tilt_probe_index; /* 0 = PAN search, 1.. = TILT probe point */
-    uint16_t tilt_goal_tenths, tilt_reference_cm;
+    /* level: TILT level (map row) in use now; scan_level: level being scanned,
+     * restored after an event. localize_level: level where LOCALIZE started. */
+    uint8_t level, scan_level, localize_level;
+    uint8_t tilt_probe_index; /* 0 = PAN search, 1.. = other TILT level */
+    uint16_t tilt_goal_tenths;
     uint32_t tilt_slew_fraction, tilt_arrived_ms;
-    bool tilt_arrived;
+    bool tilt_arrived, level_change_pending;
 } SystemFsm;
 void SystemFsm_Init(SystemFsm *fsm, uint32_t now_ms);
 void SystemFsm_Update(SystemFsm *fsm, const SystemInputs *inputs, uint32_t now_ms);

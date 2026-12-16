@@ -14,6 +14,7 @@ static SystemInputs BackgroundAssociatedFrame(const MotionHistory *history,
     input.lidar.orientation_valid = MotionHistory_Get(history,
         input.lidar.measurement_ms - SERVO_LAG_MS - CONTROL_PERIOD_MS, &pan, &tilt);
     input.lidar.angle_tenths = pan;
+    input.lidar.tilt_tenths = tilt;
     input.radar.orientation_valid = input.lidar.orientation_valid;
     input.radar.angle_tenths = pan;
     return input;
@@ -128,25 +129,25 @@ static bool TestMappingFsmTwoSweeps(void)
         CHECK(system_fixture.status.state == SYSTEM_SCAN);
         if (now < 4000U) {
             CHECK(system_fixture.status.map_phase == MAP_POSITIONING);
-            CHECK(system_fixture.background.confirmed_count == 0U);
+            CHECK(system_fixture.background[0].confirmed_count == 0U);
         } else if (now < 12000U) {
             CHECK(system_fixture.status.map_phase == MAP_FIRST_SWEEP);
         } else if (now < 20000U) {
             CHECK(system_fixture.status.map_phase == MAP_SECOND_SWEEP);
         }
         if (now < 20000U) {
-            CHECK(!system_fixture.background.frozen);
-            CHECK(BackgroundMap_ConfirmedCount(&system_fixture.background) == 0U);
+            CHECK(!system_fixture.background[0].frozen);
+            CHECK(BackgroundMap_ConfirmedCount(&system_fixture.background[0]) == 0U);
         }
         if (now == 10000U) {
-            CHECK(!BackgroundMap_Get(&system_fixture.background, 900U, &point));
+            CHECK(!BackgroundMap_Get(&system_fixture.background[0], 900U, &point));
             CHECK(point.passes[0].samples > 0U && point.passes[1].samples == 0U);
             CHECK(point.confidence == 1U);
         }
     }
-    CHECK(system_fixture.status.map_phase == MAP_FROZEN && system_fixture.background.frozen);
+    CHECK(system_fixture.status.map_phase == MAP_FROZEN && system_fixture.background[0].frozen);
     CHECK(system_fixture.status.background_points > 150U && system_fixture.status.background_ready);
-    CHECK(BackgroundMap_Get(&system_fixture.background, 900U, &point));
+    CHECK(BackgroundMap_Get(&system_fixture.background[0], 900U, &point));
     CHECK(point.distance_cm == 300U && point.confidence == 2U);
     CHECK(system_fixture.status.pan_tenths == 0U);
     /* The head continues scanning after the single initial two-leg map. */
@@ -157,7 +158,7 @@ static bool TestMappingFsmTwoSweeps(void)
                              system_fixture.status.tilt_tenths);
     }
     CHECK(system_fixture.status.state == SYSTEM_SCAN && system_fixture.status.pan_tenths > 0U);
-    CHECK(system_fixture.background.frozen);
+    CHECK(system_fixture.background[0].frozen);
     return true;
 }
 
@@ -179,9 +180,9 @@ static bool TestMappingFsmContamination(void)
                                  system_fixture.status.tilt_tenths);
             CHECK(system_fixture.status.state == SYSTEM_SCAN); /* No detection while mapping. */
         }
-        CHECK(system_fixture.background.frozen && system_fixture.status.map_phase == MAP_FROZEN);
-        CHECK(!BackgroundMap_Get(&system_fixture.background, 900U, &point));
-        CHECK(BackgroundMap_ConfirmedCount(&system_fixture.background) == 0U);
+        CHECK(system_fixture.background[0].frozen && system_fixture.status.map_phase == MAP_FROZEN);
+        CHECK(!BackgroundMap_Get(&system_fixture.background[0], 900U, &point));
+        CHECK(BackgroundMap_ConfirmedCount(&system_fixture.background[0]) == 0U);
         CHECK(!system_fixture.status.background_ready && !system_fixture.status.target_valid);
         if (mode == 0U) CHECK(point.passes[0].excluded || point.passes[1].excluded);
         /* No return in one leg, a wall in the other: neither surface nor open. */
@@ -203,19 +204,19 @@ static bool TestMappingDelayedReversal(void)
     SystemInputs delayed = Frame(12020U, 1778U, 300U, 300U, 0);
     delayed.lidar.measurement_ms = 11980U; /* Command at11900: still first sweep. */
     SystemFsm_Update(&system_fixture, &delayed, 12020U);
-    CHECK(!BackgroundMap_Get(&system_fixture.background, 1778U, &point));
+    CHECK(!BackgroundMap_Get(&system_fixture.background[0], 1778U, &point));
     CHECK(point.passes[0].samples == 1U && point.passes[1].samples == 0U);
     SystemInputs second = Frame(12200U, 1778U, 300U, 300U, 0);
     second.lidar.measurement_ms = 12180U; /* Command at12100: return sweep. */
     SystemFsm_Update(&system_fixture, &second, 12200U);
-    CHECK(!BackgroundMap_Get(&system_fixture.background, 1778U, &point));
+    CHECK(!BackgroundMap_Get(&system_fixture.background[0], 1778U, &point));
     CHECK(point.passes[0].samples == 1U && point.passes[1].samples == 1U);
     for (uint32_t now = 12220U; now <= 20000U; now += CONTROL_PERIOD_MS) {
         SystemInputs input = {0};
         SystemFsm_Update(&system_fixture, &input, now);
     }
-    CHECK(BackgroundMap_Get(&system_fixture.background, 1778U, &point));
-    CHECK(point.distance_cm == 300U && BackgroundMap_ConfirmedCount(&system_fixture.background) == 1U);
+    CHECK(BackgroundMap_Get(&system_fixture.background[0], 1778U, &point));
+    CHECK(point.distance_cm == 300U && BackgroundMap_ConfirmedCount(&system_fixture.background[0]) == 1U);
     return true;
 }
 
@@ -230,20 +231,20 @@ static bool TestMappingManualRemap(void)
         MotionHistory_Record(&history, now, system_fixture.status.pan_tenths,
                              system_fixture.status.tilt_tenths);
     }
-    CHECK(system_fixture.background.frozen);
-    CHECK(BackgroundMap_Get(&system_fixture.background, 900U, &point) && point.distance_cm == 300U);
+    CHECK(system_fixture.background[0].frozen);
+    CHECK(BackgroundMap_Get(&system_fixture.background[0], 900U, &point) && point.distance_cm == 300U);
     SystemFsm_RequestBackgroundRemap(&system_fixture);
-    CHECK(system_fixture.remap_requested && system_fixture.background.frozen);
+    CHECK(system_fixture.remap_requested && system_fixture.background[0].frozen);
     for (uint32_t now = 24020U; now <= 36000U; now += CONTROL_PERIOD_MS) {
         SystemInputs input = BackgroundAssociatedFrame(&history, now, 300U, 0);
         SystemFsm_Update(&system_fixture, &input, now);
         MotionHistory_Record(&history, now, system_fixture.status.pan_tenths,
                              system_fixture.status.tilt_tenths);
-        if (now < 36000U) CHECK(system_fixture.background.frozen);
+        if (now < 36000U) CHECK(system_fixture.background[0].frozen);
     }
-    CHECK(!system_fixture.remap_requested && !system_fixture.background.frozen);
+    CHECK(!system_fixture.remap_requested && !system_fixture.background[0].frozen);
     CHECK(system_fixture.status.map_phase == MAP_FIRST_SWEEP && system_fixture.status.pan_tenths == 0U);
-    CHECK(BackgroundMap_ConfirmedCount(&system_fixture.background) == 0U);
+    CHECK(BackgroundMap_ConfirmedCount(&system_fixture.background[0]) == 0U);
     for (uint32_t now = 36020U; now <= 52000U; now += CONTROL_PERIOD_MS) {
         SystemInputs input = BackgroundAssociatedFrame(&history, now, 600U, 0);
         SystemFsm_Update(&system_fixture, &input, now);
@@ -251,8 +252,8 @@ static bool TestMappingManualRemap(void)
                              system_fixture.status.tilt_tenths);
         CHECK(system_fixture.status.state == SYSTEM_SCAN);
     }
-    CHECK(system_fixture.background.frozen && system_fixture.status.map_phase == MAP_FROZEN);
-    CHECK(BackgroundMap_Get(&system_fixture.background, 900U, &point) && point.distance_cm == 600U);
+    CHECK(system_fixture.background[0].frozen && system_fixture.status.map_phase == MAP_FROZEN);
+    CHECK(BackgroundMap_Get(&system_fixture.background[0], 900U, &point) && point.distance_cm == 600U);
     CHECK(system_fixture.status.background_ready);
     return true;
 }
@@ -318,21 +319,21 @@ static bool TestMappingFsmOpenSpace(void)
         CHECK(system_fixture.status.state == SYSTEM_SCAN);
     }
     CHECK(system_fixture.status.map_phase == MAP_FROZEN);
-    CHECK(BackgroundMap_ConfirmedCount(&system_fixture.background) == 0U);
-    CHECK(BackgroundMap_OpenCount(&system_fixture.background) > 150U);
+    CHECK(BackgroundMap_ConfirmedCount(&system_fixture.background[0]) == 0U);
+    CHECK(BackgroundMap_OpenCount(&system_fixture.background[0]) > 150U);
     CHECK(system_fixture.status.background_ready);
-    CHECK(BackgroundMap_IsOpen(&system_fixture.background, 900U));
+    CHECK(BackgroundMap_IsOpen(&system_fixture.background[0], 900U));
     return true;
 }
 
 static void OpenBackgroundScan(void)
 {
     SystemFsm_Init(&system_fixture, 0U);
-    BackgroundMap_Init(&system_fixture.background);
+    BackgroundMap_Init(&system_fixture.background[0]);
     for (uint32_t pass = 1U; pass <= BACKGROUND_CONFIRM_PASSES; ++pass)
         for (uint16_t angle = 0U; angle <= 1800U; angle += 10U)
-            BackgroundMap_ObserveEmpty(&system_fixture.background, angle, pass);
-    BackgroundMap_Freeze(&system_fixture.background);
+            BackgroundMap_ObserveEmpty(&system_fixture.background[0], angle, pass);
+    BackgroundMap_Freeze(&system_fixture.background[0]);
     system_fixture.status.map_phase = MAP_FROZEN;
     for (uint32_t now = 0U; now <= 8000U; now += CONTROL_PERIOD_MS) {
         SystemInputs empty = {0};

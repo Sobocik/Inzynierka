@@ -17,22 +17,23 @@
 #define TILT_PWM_MIN_US 1000U
 #define TILT_PWM_CENTER_US 1500U
 #define TILT_PWM_MAX_US 2000U
+/* TILT levels: every level gets its own full PAN scan (0->180->0) and its
+ * own row of the background map, so the map is a TILT_LEVEL_COUNT x
+ * BACKGROUND_BINS matrix. The levels span the 45 degree vertical design range
+ * (nominal 90..45 degrees); which end is physically "up" depends on how the
+ * servo is mounted. Level 0 is the start position. */
+#if TILT_ENABLE
+#define TILT_LEVEL_COUNT 3U
+#define TILT_LEVELS_TENTHS {900U, 675U, 450U}
+#define TILT_START_DEG_TENTHS 900U
+#else
 #define TILT_START_DEG_TENTHS 800U
-/* TILT probe points used by LOCALIZE after the PAN search fails. Together they
- * span the 45 degree vertical design range (45..90 degrees nominal); the scan
- * level TILT_START_DEG_TENTHS lies between them. Which end is physically "up"
- * depends on how the servo is mounted. Set TILT_PROBE_ENABLE to 0 to restore
- * the PAN-only search. */
-#ifndef TILT_PROBE_ENABLE
-#define TILT_PROBE_ENABLE TILT_ENABLE
+#define TILT_LEVEL_COUNT 1U
+#define TILT_LEVELS_TENTHS {TILT_START_DEG_TENTHS}
 #endif
-#define TILT_PROBE_UP_TENTHS 900U
-#define TILT_PROBE_DOWN_TENTHS 450U
 #define TILT_MAX_SPEED_TENTHS_S 600U
+/* LOCALIZE: time spent at each other TILT level on the target's bearing. */
 #define TILT_PROBE_DWELL_MS 600U
-/* Off the scan level there is no background map: a return counts as the
- * target only if it is close to the target's last known distance. */
-#define TILT_PROBE_COHERENCE_CM 50U
 #define SERVO_SETTLE_MS 200U
 #define PAN_MAX_SPEED_TENTHS_S 600U
 #define SEARCH_SPEED_TENTHS_S 360U /* 36 deg/s */

@@ -29,12 +29,30 @@ static uint32_t ServoTravelMs(uint16_t from, uint16_t to)
     return (distance * 1000U + PAN_MAX_SPEED_TENTHS_S - 1U) /
            PAN_MAX_SPEED_TENTHS_S;
 }
-static const uint16_t tilt_probe_points[] = {TILT_PROBE_UP_TENTHS, TILT_PROBE_DOWN_TENTHS};
-#define TILT_PROBE_COUNT ((uint8_t)(sizeof(tilt_probe_points) / sizeof(tilt_probe_points[0])))
-_Static_assert(TILT_PROBE_DOWN_TENTHS < TILT_START_DEG_TENTHS &&
-               TILT_START_DEG_TENTHS < TILT_PROBE_UP_TENTHS &&
-               TILT_PROBE_UP_TENTHS <= 900U,
-               "TILT probe points must lie on both sides of the scan level");
+static const uint16_t tilt_levels[TILT_LEVEL_COUNT] = TILT_LEVELS_TENTHS;
+_Static_assert(TILT_LEVEL_COUNT >= 1U && TILT_LEVEL_COUNT <= 8U,
+               "TILT_LEVEL_COUNT must be 1..8");
+_Static_assert(sizeof((const uint16_t[])TILT_LEVELS_TENTHS) ==
+               TILT_LEVEL_COUNT * sizeof(uint16_t),
+               "TILT_LEVELS_TENTHS must list TILT_LEVEL_COUNT angles");
+
+static uint16_t LevelTilt(uint8_t level) { return tilt_levels[level]; }
+/* Map row of the TILT level in use now. */
+static BackgroundMap_t *Map(SystemFsm *f) { return &f->background[f->level]; }
+/* k-th other level to probe around origin (k = 1..), nearest first:
+ * origin+1, origin-1, origin+2, origin-2, ... */
+static bool ProbeLevel(uint8_t origin, uint8_t k, uint8_t *level)
+{
+    uint8_t found = 0U;
+    for (int32_t distance = 1; distance < (int32_t)TILT_LEVEL_COUNT; ++distance) {
+        for (int32_t sign = 1; sign >= -1; sign -= 2) {
+            int32_t candidate = (int32_t)origin + sign * distance;
+            if (candidate < 0 || candidate >= (int32_t)TILT_LEVEL_COUNT) continue;
+            if (++found == k) { *level = (uint8_t)candidate; return true; }
+        }
+    }
+    return false;
+}
 
 static void MoveTiltToward(SystemFsm *f, uint16_t target, uint32_t dt)
 {
@@ -48,8 +66,7 @@ static void MoveTiltToward(SystemFsm *f, uint16_t target, uint32_t dt)
     f->status.tilt_tenths = (uint16_t)(current < target ? current + step : current - step);
 }
 /* Moves TILT toward goal; true once it has been there for SERVO_SETTLE_MS.
- * While the goal is the scan level and TILT already stands there, this is
- * immediately true, so the PAN-only behaviour is unchanged. */
+ * If TILT already stands at the goal this is immediately true. */
 static bool TiltReach(SystemFsm *f, uint16_t goal, uint32_t now, uint32_t dt)
 {
     if (goal != f->tilt_goal_tenths) {
@@ -64,13 +81,6 @@ static bool TiltReach(SystemFsm *f, uint16_t goal, uint32_t now, uint32_t dt)
     }
     if (!f->tilt_arrived) { f->tilt_arrived = true; f->tilt_arrived_ms = now; }
     return (uint32_t)(now - f->tilt_arrived_ms) >= SERVO_SETTLE_MS;
-}
-/* Off the scan level there is no background map: accept a return only near
- * the target's last known distance. */
-static bool NearReference(uint16_t distance_cm, uint16_t reference_cm)
-{
-    return distance_cm > 0U && distance_cm <= TARGET_TRACK_MAX_CM && reference_cm > 0U &&
-        AbsDiff(distance_cm, reference_cm) <= TILT_PROBE_COHERENCE_CM;
 }
 static void SearchInit(SystemFsm *f, uint16_t center, uint16_t half_range)
 {
@@ -95,6 +105,7 @@ static void BeginLocalization(SystemFsm *f, uint32_t now, uint16_t origin,
     f->localize_candidate_distance_cm = 0U;
     f->localize_offset_tenths = LOCALIZE_STEP_TENTHS;
     f->tilt_probe_index = 0U;
+    f->localize_level = f->level;
     f->localize_goal_tenths = LimitAngle((int32_t)f->localize_origin_tenths +
         f->localize_direction * (int32_t)f->localize_offset_tenths);
     if (f->localize_goal_tenths == f->localize_origin_tenths) {
@@ -127,6 +138,7 @@ static int8_t TargetSearchDirection(const SystemFsm *f)
 static void ResumeScan(SystemFsm *f, uint32_t now)
 {
     f->suppression_active = false;
+    f->level = f->scan_level;
     Enter(f, SYSTEM_SCAN, now);
     f->resume_pending = true;
     f->arrived = false;
@@ -213,7 +225,7 @@ void SystemFsm_RequestBackgroundRemap(SystemFsm *f)
 
 static void BeginMapping(SystemFsm *f)
 {
-    BackgroundMap_Init(&f->background);
+    BackgroundMap_Init(Map(f));
     f->map_started_ms = f->scan.motion_started_ms;
     f->status.map_phase = MAP_FIRST_SWEEP;
     f->remap_requested = false;
@@ -233,6 +245,7 @@ static void MapInitialSweeps(SystemFsm *f, const SystemInputs *in, uint32_t now,
     const SystemLidar *lidar = &in->lidar;
     uint32_t sample_offset = LidarCommandTime(lidar) - f->map_started_ms;
     if (new_lidar && lidar->orientation_valid && lidar->angle_tenths <= 1800U &&
+        AbsDiff(lidar->tilt_tenths, LevelTilt(f->level)) <= ANGLE_UNCERTAINTY_TENTHS &&
         sample_offset < cycle_ms &&
         (uint32_t)(now - lidar->received_ms) <= LIDAR_MAX_AGE_MS) {
         /* Samples delivered after the reversal still belong to their original
@@ -241,16 +254,16 @@ static void MapInitialSweeps(SystemFsm *f, const SystemInputs *in, uint32_t now,
         if (!lidar_ok) {
             /* Oriented and fresh, but no usable return: record empty space
              * (e.g. nothing within 12 m) instead of discarding the bin. */
-            BackgroundMap_ObserveEmpty(&f->background, lidar->angle_tenths, pass);
+            BackgroundMap_ObserveEmpty(Map(f), lidar->angle_tenths, pass);
         } else {
-            BackgroundMap_Observe(&f->background, lidar->angle_tenths,
+            BackgroundMap_Observe(Map(f), lidar->angle_tenths,
                                   lidar->distance_cm, pass, true);
         }
     }
 
     uint32_t elapsed = now - f->map_started_ms;
     if (elapsed >= cycle_ms) {
-        BackgroundMap_Freeze(&f->background);
+        BackgroundMap_Freeze(Map(f));
         f->status.map_phase = MAP_FROZEN;
     } else if (elapsed >= SCAN_HALF_CYCLE_MS) {
         f->status.map_phase = MAP_SECOND_SWEEP;
@@ -275,12 +288,13 @@ void SystemFsm_Init(SystemFsm *f, uint32_t now)
     f->status.state = SYSTEM_SCAN;
     f->status.classification = OBJECT_UNKNOWN;
     f->status.pan_tenths = PulseAngle(PAN_PWM_CENTER_US);
-    f->status.tilt_tenths = TILT_START_DEG_TENTHS;
-    f->tilt_goal_tenths = TILT_START_DEG_TENTHS;
+    f->status.tilt_tenths = LevelTilt(0U);
+    f->tilt_goal_tenths = LevelTilt(0U);
     f->tilt_arrived = true; f->tilt_arrived_ms = now - SERVO_SETTLE_MS;
     f->last_update_ms = now; f->entered_ms = now;
     ScanMotion_Init(&f->scan, now);
-    BackgroundMap_Init(&f->background);
+    for (uint8_t level = 0U; level < TILT_LEVEL_COUNT; ++level)
+        BackgroundMap_Init(&f->background[level]);
     TargetTracking_Reset(&f->target);
 }
 static void Scan(SystemFsm *f, const SystemInputs *in, uint32_t now,
@@ -288,7 +302,7 @@ static void Scan(SystemFsm *f, const SystemInputs *in, uint32_t now,
 {
     if (f->resume_pending) {
         MoveToward(f, f->saved_scan_angle, dt, PAN_MAX_SPEED_TENTHS_S);
-        bool tilt_ready = TiltReach(f, TILT_START_DEG_TENTHS, now, dt);
+        bool tilt_ready = TiltReach(f, LevelTilt(f->level), now, dt);
         if (f->status.pan_tenths == f->saved_scan_angle && !f->arrived) {
             f->arrived = true; f->arrived_ms = now;
         }
@@ -300,22 +314,45 @@ static void Scan(SystemFsm *f, const SystemInputs *in, uint32_t now,
         }
         return;
     }
-    uint32_t previous_cycle = f->scan.motion_started_ms;
+    if (f->level_change_pending) {
+        /* PAN waits at 0 degrees while TILT moves to the next level. */
+        if (!TiltReach(f, LevelTilt(f->level), now, dt)) return;
+        ScanMotion_Resume(&f->scan, now);
+        f->level_change_pending = false;
+        if (!Map(f)->frozen) BeginMapping(f);
+        else f->status.map_phase = MAP_FROZEN;
+    }
+    TowerControl_ScanPhase_t previous_phase = f->scan.phase;
     ScanMotion_Update(&f->scan, now);
     f->status.scan_phase = f->scan.phase;
     f->status.pan_tenths = PulseAngle(f->scan.pulse_us);
     if (f->scan.phase == TOWER_SCAN_POSITIONING_START) return;
-    if (f->status.map_phase == MAP_POSITIONING ||
-        (f->remap_requested && f->scan.motion_started_ms != previous_cycle &&
-         f->scan.phase == TOWER_SCAN_FORWARD)) {
-        BeginMapping(f);
+    if (f->status.map_phase == MAP_POSITIONING) BeginMapping(f);
+    if (previous_phase == TOWER_SCAN_BACKWARD && f->scan.phase == TOWER_SCAN_FORWARD) {
+        /* A full 0->180->0 cycle at this level is done. */
+        if (f->status.map_phase != MAP_FROZEN)
+            MapInitialSweeps(f, in, now, new_lidar, lidar_ok); /* freezes the row */
+        if (f->remap_requested) {
+            for (uint8_t level = 0U; level < TILT_LEVEL_COUNT; ++level)
+                BackgroundMap_Init(&f->background[level]);
+            f->remap_requested = false;
+        }
+        f->changed_count = 0U;
+        if (TILT_LEVEL_COUNT > 1U) {
+            ScanMotion_Pause(&f->scan, now);
+            f->scan_level = (uint8_t)((f->scan_level + 1U) % TILT_LEVEL_COUNT);
+            f->level = f->scan_level;
+            f->level_change_pending = true;
+            return;
+        }
+        if (!Map(f)->frozen) BeginMapping(f);
     }
     if (f->status.map_phase != MAP_FROZEN) {
         MapInitialSweeps(f, in, now, new_lidar, lidar_ok);
         return;
     }
     bool scan_sample = lidar_ok && FromCurrentScanPass(&f->scan, &in->lidar, now);
-    bool changed = scan_sample && BackgroundMap_IsChange(&f->background,
+    bool changed = scan_sample && BackgroundMap_IsChange(Map(f),
         in->lidar.angle_tenths, in->lidar.distance_cm);
     if (f->suppression_active && (uint32_t)(now - f->suppression_ms) >= LIDAR_REPEAT_SUPPRESSION_MS) {
         f->suppression_active = false;
@@ -324,7 +361,7 @@ static void Scan(SystemFsm *f, const SystemInputs *in, uint32_t now,
      * against, so one noisy return must not start an event: require a longer
      * run of returns at a consistent distance. */
     bool open_change = changed &&
-        BackgroundMap_IsOpen(&f->background, in->lidar.angle_tenths);
+        BackgroundMap_IsOpen(Map(f), in->lidar.angle_tenths);
     if (new_lidar) {
         if (changed) {
             uint16_t coherence_cm = open_change ? EVENT_OPEN_COHERENCE_CM :
@@ -402,7 +439,7 @@ static void Verify(SystemFsm *f, const SystemInputs *in, uint32_t now,
         (uint32_t)(now - LidarCommandTime(&in->lidar)) <= elapsed &&
         AbsDiff(in->lidar.angle_tenths, f->frozen_angle) <= ANGLE_UNCERTAINTY_TENTHS;
     if (new_lidar && (uint32_t)(now - in->lidar.received_ms) <= LIDAR_MAX_AGE_MS) {
-        bool changed = lidar_settled && BackgroundMap_IsChange(&f->background,
+        bool changed = lidar_settled && BackgroundMap_IsChange(Map(f),
             in->lidar.angle_tenths, in->lidar.distance_cm);
         ObjectDetection_AddLidar(&f->verification, in->lidar.measurement_ms,
             in->lidar.distance_cm, lidar_settled, changed);
@@ -430,31 +467,35 @@ static void Verify(SystemFsm *f, const SystemInputs *in, uint32_t now,
         ResumeScan(f, now);
     }
 }
-/* After the PAN search at the scan level fails, the head returns to the
- * origin bearing and checks the TILT probe points (up, then down). A return
- * near the target's last distance there is held in TRACK at that TILT. */
+/* After the PAN search fails at the level where the target was lost, the
+ * head returns to the origin bearing and checks the other TILT levels, nearest
+ * first, each against its own row of the background map. A change found there
+ * is held in TRACK at that level. */
 static void LocalizeTilt(SystemFsm *f, const SystemInputs *in, uint32_t now,
                          uint32_t dt, bool new_lidar, bool lidar_ok)
 {
     uint16_t bearing = f->localize_goal_tenths;
     MoveToward(f, bearing, dt, SEARCH_SPEED_TENTHS_S);
-    if (f->tilt_probe_index > TILT_PROBE_COUNT) {
-        /* All probe points checked: back to the scan level, then LOST. */
-        if (TiltReach(f, TILT_START_DEG_TENTHS, now, dt) && f->status.pan_tenths == bearing)
+    uint8_t level;
+    if (!ProbeLevel(f->localize_level, f->tilt_probe_index, &level)) {
+        /* All levels checked: LOST searches at the level of the loss. */
+        f->level = f->localize_level;
+        if (TiltReach(f, LevelTilt(f->level), now, dt) && f->status.pan_tenths == bearing)
             BeginLost(f, now, bearing);
         return;
     }
-    /* PAN reaches the bearing first, so the dwell starts at the probe point. */
+    /* PAN reaches the bearing first, so the dwell starts at the level. */
     if (f->status.pan_tenths != bearing) return;
-    uint16_t level = tilt_probe_points[f->tilt_probe_index - 1U];
-    if (!TiltReach(f, level, now, dt)) return;
+    f->level = level;
+    if (!TiltReach(f, LevelTilt(level), now, dt)) return;
     if (new_lidar) {
         bool hit = lidar_ok &&
             (uint32_t)(now - in->lidar.received_ms) <= LIDAR_MAX_AGE_MS &&
             TimeReached(LidarCommandTime(&in->lidar), f->tilt_arrived_ms) &&
-            AbsDiff(in->lidar.tilt_tenths, level) <= ANGLE_UNCERTAINTY_TENTHS &&
+            AbsDiff(in->lidar.tilt_tenths, LevelTilt(level)) <= ANGLE_UNCERTAINTY_TENTHS &&
             AbsDiff(in->lidar.angle_tenths, bearing) <= ANGLE_UNCERTAINTY_TENTHS &&
-            NearReference(in->lidar.distance_cm, f->tilt_reference_cm);
+            in->lidar.distance_cm > 0U && in->lidar.distance_cm <= TARGET_TRACK_MAX_CM &&
+            BackgroundMap_IsChange(Map(f), in->lidar.angle_tenths, in->lidar.distance_cm);
         if (hit && f->localize_hits > 0U &&
             AbsDiff(in->lidar.distance_cm, f->localize_candidate_distance_cm) >
                 VERIFY_LIDAR_COHERENCE_CM) f->localize_hits = 0U;
@@ -467,7 +508,7 @@ static void LocalizeTilt(SystemFsm *f, const SystemInputs *in, uint32_t now,
             uint16_t distance = (uint16_t)(((uint32_t)f->localize_candidate_distance_cm +
                 in->lidar.distance_cm + 1U) / 2U);
             if (HoldForeground(f, now, bearing, distance, in->lidar.measurement_ms, false))
-                return; /* TILT stays at this probe point while tracking. */
+                return; /* TILT stays at this level while tracking. */
             f->localize_hits = 0U;
         }
     }
@@ -483,18 +524,12 @@ static void Localize(SystemFsm *f, const SystemInputs *in, uint32_t now,
         LocalizeTilt(f, in, now, dt, new_lidar, lidar_ok);
         return;
     }
-    /* The background map exists only at the scan level: when the target was
-     * lost at a TILT probe point, return there before the PAN search. */
-    if (!TiltReach(f, TILT_START_DEG_TENTHS, now, dt)) {
-        f->localize_hits = 0U;
-        return;
-    }
     MoveToward(f, f->localize_goal_tenths, dt, SEARCH_SPEED_TENTHS_S);
     if (new_lidar && lidar_ok &&
         (uint32_t)(now - in->lidar.received_ms) <= LIDAR_MAX_AGE_MS) {
         bool foreground = in->lidar.distance_cm > 0U &&
             in->lidar.distance_cm <= TARGET_TRACK_MAX_CM &&
-            BackgroundMap_IsChange(&f->background, in->lidar.angle_tenths,
+            BackgroundMap_IsChange(Map(f), in->lidar.angle_tenths,
                                    in->lidar.distance_cm);
         bool coherent = f->localize_hits == 0U ||
             (AbsDiff(in->lidar.distance_cm, f->localize_candidate_distance_cm) <=
@@ -542,16 +577,14 @@ static void Localize(SystemFsm *f, const SystemInputs *in, uint32_t now,
             if (f->localize_offset_tenths >= LOCALIZE_SEARCH_RANGE_TENTHS) {
                 uint16_t center = f->target.has_sample ? f->target.angle_tenths :
                                   f->localize_origin_tenths;
-#if TILT_PROBE_ENABLE
-                f->tilt_probe_index = 1U;
-                f->localize_goal_tenths = LimitAngle(center);
-                f->tilt_reference_cm = f->target.has_sample ? f->target.distance_cm :
-                                       f->event_lidar_distance;
-                f->localize_hits = 0U;
-                f->slew_fraction = 0U;
-#else
-                BeginLost(f, now, center);
-#endif
+                if (TILT_LEVEL_COUNT > 1U) {
+                    f->tilt_probe_index = 1U;
+                    f->localize_goal_tenths = LimitAngle(center);
+                    f->localize_hits = 0U;
+                    f->slew_fraction = 0U;
+                } else {
+                    BeginLost(f, now, center);
+                }
                 return;
             }
             uint16_t next_offset = (uint16_t)(f->localize_offset_tenths +
@@ -575,15 +608,10 @@ static void TrackHold(SystemFsm *f, const SystemInputs *in, uint32_t now,
         bool settled_sample = lidar_ok &&
             AbsDiff(in->lidar.angle_tenths, f->frozen_angle) <= ANGLE_UNCERTAINTY_TENTHS &&
             TimeReached(LidarCommandTime(&in->lidar), f->track_settle_until_ms);
-        bool off_scan_level = f->status.tilt_tenths != TILT_START_DEG_TENTHS;
-        bool foreground = off_scan_level ?
-            settled_sample &&
-                AbsDiff(in->lidar.tilt_tenths, f->status.tilt_tenths) <= ANGLE_UNCERTAINTY_TENTHS &&
-                NearReference(in->lidar.distance_cm, f->target.distance_cm) :
-            settled_sample && in->lidar.distance_cm > 0U &&
-                in->lidar.distance_cm <= TARGET_TRACK_MAX_CM &&
-                BackgroundMap_IsChange(&f->background, in->lidar.angle_tenths,
-                                       in->lidar.distance_cm);
+        bool foreground = settled_sample && in->lidar.distance_cm > 0U &&
+            in->lidar.distance_cm <= TARGET_TRACK_MAX_CM &&
+            BackgroundMap_IsChange(Map(f), in->lidar.angle_tenths,
+                                   in->lidar.distance_cm);
         if (foreground) {
             f->track_missing_count = 0U;
             f->target.distance_cm = in->lidar.distance_cm;
@@ -652,7 +680,7 @@ static void Search(SystemFsm *f, const SystemInputs *in, uint32_t now,
     bool candidate = new_lidar && lidar_ok && in->lidar.distance_cm <= TARGET_TRACK_MAX_CM &&
         in->lidar.angle_tenths >= f->search.min_angle &&
         in->lidar.angle_tenths <= f->search.max_angle &&
-        BackgroundMap_IsChange(&f->background, in->lidar.angle_tenths, in->lidar.distance_cm);
+        BackgroundMap_IsChange(Map(f), in->lidar.angle_tenths, in->lidar.distance_cm);
     /* No map -> no invented bearing. Only foreground changes supported by
      * the frozen map (a confirmed surface or confirmed empty space) can seed a track. Radar alone cannot supply evidence. */
     if (candidate) {
@@ -686,7 +714,11 @@ static void Search(SystemFsm *f, const SystemInputs *in, uint32_t now,
 void SystemFsm_Update(SystemFsm *f, const SystemInputs *in, uint32_t now)
 {
     uint32_t dt = now - f->last_update_ms; f->last_update_ms = now;
-    bool lidar_ok = LidarValid(in, now), radar_ok = RadarFresh(in, now);
+    /* A LiDAR sample counts only if it was taken at the TILT level in use:
+     * every map row belongs to one level. */
+    bool lidar_ok = LidarValid(in, now) &&
+        AbsDiff(in->lidar.tilt_tenths, LevelTilt(f->level)) <= ANGLE_UNCERTAINTY_TENTHS;
+    bool radar_ok = RadarFresh(in, now);
     bool new_lidar = in->lidar.has_sample && (!f->have_lidar || f->last_lidar_ms != in->lidar.received_ms);
     bool new_radar = in->radar.has_sample && (!f->have_radar || f->last_radar_ms != in->radar.received_ms);
     if (!lidar_ok || (f->have_lidar && (uint32_t)(now - f->last_lidar_ms) > LIDAR_MAX_AGE_MS))
@@ -731,10 +763,10 @@ void SystemFsm_Update(SystemFsm *f, const SystemInputs *in, uint32_t now)
     }
     default: ResumeScan(f, now); break;
     }
-    f->status.background_points = BackgroundMap_ConfirmedCount(&f->background);
-    f->status.background_ready = BackgroundMap_IsReady(&f->background);
+    f->status.background_points = BackgroundMap_ConfirmedCount(Map(f));
+    f->status.background_ready = BackgroundMap_IsReady(Map(f));
     BackgroundPoint background_here = {0};
-    f->status.background_here_valid = BackgroundMap_Get(&f->background,
+    f->status.background_here_valid = BackgroundMap_Get(Map(f),
         f->status.pan_tenths, &background_here);
     f->status.background_here_distance_cm = f->status.background_here_valid ?
         background_here.distance_cm : 0U;

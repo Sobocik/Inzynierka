@@ -1,5 +1,5 @@
-/* TILT probe points in LOCALIZE (pure logic, no hardware).
- * Native run:
+/* TILT levels: full PAN scan per level, background map matrix, LOCALIZE
+ * across levels. Pure logic, no hardware. Native run:
  *   gcc -std=c11 -ICore/Inc tests/test_tilt_probe.c Core/Src/{scan_motion,motion_history,
  *       background_map,object_detection,target_tracking,kalman_filter,system_fsm}.c -lm
  */
@@ -10,43 +10,46 @@
 static SystemFsm f;
 static MotionHistory history;
 static int failures;
+static const uint16_t levels[TILT_LEVEL_COUNT] = TILT_LEVELS_TENTHS;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); failures++; } } while (0)
 
-/* scenario 0: person gone, 1: visible only at the UP point, 2: only DOWN. */
-static uint16_t World(int scenario, uint32_t now, uint16_t pan, uint16_t tilt)
+/* Background differs per level: e.g. a wall at 8 m on top, ground closer
+ * the lower the head looks. */
+static uint16_t Background(uint16_t tilt)
 {
-    bool bearing = pan >= 880U && pan <= 920U;
-    if (scenario == 1 && now < 30000U && bearing && tilt >= TILT_PROBE_UP_TENTHS - 20U) return 300U;
-    if (scenario == 2 && bearing && tilt <= TILT_PROBE_DOWN_TENTHS + 20U) return 300U;
-    return 600U;
+    if (tilt >= levels[0] - 20U) return 800U;
+    if (tilt >= levels[1] - 20U) return 500U;
+    return 250U;
+}
+static int LevelOf(uint16_t tilt)
+{
+    for (int i = 0; i < (int)TILT_LEVEL_COUNT; ++i)
+        if (tilt + 20U >= levels[i] && tilt <= levels[i] + 20U) return i;
+    return -1;
 }
 
-static void Run(int scenario, uint32_t end, SystemState *final_state, bool *tracked_off_level,
-                uint16_t *min_tilt, uint16_t *max_tilt)
+typedef struct { uint32_t from, to; int level; } Visible; /* person at PAN 90 deg, 150 cm */
+static uint16_t World(const Visible *v, int count, uint32_t now, uint16_t pan, uint16_t tilt)
 {
+    for (int i = 0; i < count; ++i)
+        if (now >= v[i].from && now < v[i].to && LevelOf(tilt) == v[i].level &&
+            pan >= 880U && pan <= 920U) return 150U;
+    return Background(tilt);
+}
+
+typedef struct {
+    bool frozen_all, tracked[TILT_LEVEL_COUNT];
+    uint32_t mapped_ms;
+    bool tilt_jump, scanned[TILT_LEVEL_COUNT];
+} Trace;
+
+static void Run(const Visible *v, int count, uint32_t end, Trace *t)
+{
+    *t = (Trace){0};
     SystemFsm_Init(&f, 0U);
     history = (MotionHistory){0};
-    BackgroundMap_Init(&f.background);
-    for (uint32_t pass = 1U; pass <= BACKGROUND_CONFIRM_PASSES; ++pass)
-        for (uint16_t angle = 0U; angle <= 1800U; angle += 10U)
-            BackgroundMap_Observe(&f.background, angle, 600U, pass, true);
-    BackgroundMap_Freeze(&f.background);
-    f.status.map_phase = MAP_FROZEN;
-
-    /* Start in TRACK at 90 deg PAN, scan level TILT, target at 300 cm. */
-    uint32_t now = 10000U;
-    f.status.pan_tenths = 900U; f.frozen_angle = 900U; f.saved_scan_angle = 900U;
-    for (uint32_t t = now - 2000U; t <= now; t += CONTROL_PERIOD_MS)
-        MotionHistory_Record(&history, t, 900U, TILT_START_DEG_TENTHS);
-    TargetObservation_t seed = {.valid = true, .evidence = true, .angle_tenths = 900U,
-        .distance_cm = 300U, .received_ms = now, .pass_id = 1U};
-    (void)TargetTracking_Seed(&f.target, &seed, now, 0, false);
-    f.status.state = SYSTEM_TRACK; f.entered_ms = now; f.last_update_ms = now;
-    f.last_lidar_ms = now; f.have_lidar = true; f.track_settle_until_ms = now - 1000U;
-
-    *tracked_off_level = false;
-    *min_tilt = *max_tilt = TILT_START_DEG_TENTHS;
-    for (now += CONTROL_PERIOD_MS; now < end; now += CONTROL_PERIOD_MS) {
+    SystemState previous = f.status.state;
+    for (uint32_t now = CONTROL_PERIOD_MS; now < end; now += CONTROL_PERIOD_MS) {
         SystemInputs in = {0};
         uint32_t measured = now - LIDAR_TRANSPORT_DELAY_MS;
         in.lidar.has_sample = true; in.lidar.valid = true;
@@ -55,46 +58,61 @@ static void Run(int scenario, uint32_t end, SystemState *final_state, bool *trac
             measured - SERVO_LAG_MS - CONTROL_PERIOD_MS,
             &in.lidar.angle_tenths, &in.lidar.tilt_tenths);
         in.lidar.distance_cm = in.lidar.orientation_valid ?
-            World(scenario, now, in.lidar.angle_tenths, in.lidar.tilt_tenths) : 600U;
+            World(v, count, now, in.lidar.angle_tenths, in.lidar.tilt_tenths) : 600U;
         uint16_t previous_tilt = f.status.tilt_tenths;
         SystemFsm_Update(&f, &in, now);
         MotionHistory_Record(&history, now, f.status.pan_tenths, f.status.tilt_tenths);
-        /* TILT never jumps: at most TILT_MAX_SPEED per control period. */
         uint16_t step = previous_tilt > f.status.tilt_tenths ?
             previous_tilt - f.status.tilt_tenths : f.status.tilt_tenths - previous_tilt;
-        CHECK(step <= TILT_MAX_SPEED_TENTHS_S * CONTROL_PERIOD_MS * 2U / 1000U);
-        if (f.status.state == SYSTEM_TRACK && f.status.tilt_tenths != TILT_START_DEG_TENTHS)
-            *tracked_off_level = true;
-        if (f.status.state == SYSTEM_SCAN) CHECK(f.status.tilt_tenths == TILT_START_DEG_TENTHS ||
-                                                 f.resume_pending);
-        if (f.status.tilt_tenths < *min_tilt) *min_tilt = f.status.tilt_tenths;
-        if (f.status.tilt_tenths > *max_tilt) *max_tilt = f.status.tilt_tenths;
+        if (step > TILT_MAX_SPEED_TENTHS_S * CONTROL_PERIOD_MS * 2U / 1000U) t->tilt_jump = true;
+        int level = LevelOf(f.status.tilt_tenths);
+        if (f.status.state == SYSTEM_SCAN && level >= 0) t->scanned[level] = true;
+        if (f.status.state == SYSTEM_TRACK && level >= 0) t->tracked[level] = true;
+        bool all = true;
+        for (unsigned i = 0; i < TILT_LEVEL_COUNT; ++i) all = all && f.background[i].frozen;
+        if (all && !t->frozen_all) { t->frozen_all = true; t->mapped_ms = now; }
+        if (f.status.state != previous) {
+            printf("    t=%6.2f s %-8s PAN=%5.1f TILT=%4.1f\n", now / 1000.0,
+                   SystemFsm_StateName(f.status.state), f.status.pan_tenths / 10.0,
+                   f.status.tilt_tenths / 10.0);
+            previous = f.status.state;
+        }
     }
-    *final_state = f.status.state;
 }
 
 int main(void)
 {
-    SystemState state; bool off_level; uint16_t lo, hi;
+    Trace t;
+    printf("1) empty scene: every level scanned and mapped\n");
+    Run(NULL, 0, 80000U, &t);
+    CHECK(t.frozen_all && !t.tilt_jump);
+    for (unsigned i = 0; i < TILT_LEVEL_COUNT; ++i) {
+        BackgroundPoint p;
+        CHECK(t.scanned[i]);
+        CHECK(BackgroundMap_Get(&f.background[i], 900U, &p) && p.distance_cm == Background(levels[i]));
+        CHECK(BackgroundMap_ConfirmedCount(&f.background[i]) >= 179U); /* 0-1 deg missing as before */
+    }
+    CHECK(f.status.state == SYSTEM_SCAN);
+    printf("   map matrix ready after %.1f s\n", t.mapped_ms / 1000.0);
 
-    /* Nobody anywhere: both probe points are checked, then LOST and SCAN. */
-    Run(0, 70000U, &state, &off_level, &lo, &hi);
-    CHECK(lo == TILT_PROBE_DOWN_TENTHS && hi == TILT_PROBE_UP_TENTHS);
-    CHECK(!off_level && state == SYSTEM_SCAN && f.status.tilt_tenths == TILT_START_DEG_TENTHS);
+    printf("2) person seen only at the lowest level is found by that level's scan\n");
+    const Visible low[] = {{60000U, 200000U, (int)TILT_LEVEL_COUNT - 1}};
+    Run(low, 1, 140000U, &t);
+    CHECK(t.tracked[TILT_LEVEL_COUNT - 1] && f.status.state == SYSTEM_TRACK);
+    CHECK(f.status.tilt_tenths == levels[TILT_LEVEL_COUNT - 1] && !t.tilt_jump);
 
-    /* Person visible only at the UP point: TRACK holds that TILT. */
-    Run(1, 29000U, &state, &off_level, &lo, &hi);
-    CHECK(state == SYSTEM_TRACK && f.status.tilt_tenths == TILT_PROBE_UP_TENTHS);
-    CHECK(f.status.pan_tenths == 900U);
+    printf("3) person moves from level 0 to level 1: LOCALIZE finds it one level lower\n");
+    const Visible move[] = {{55000U, 75000U, 0}, {72000U, 200000U, 1}};
+    Run(move, 2, 110000U, &t);
+    CHECK(t.tracked[0] && t.tracked[1] && f.status.state == SYSTEM_TRACK);
+    CHECK(f.status.tilt_tenths == levels[1]);
 
-    /* ...and when the person leaves, the head returns to the scan level. */
-    Run(1, 70000U, &state, &off_level, &lo, &hi);
-    CHECK(off_level && state == SYSTEM_SCAN && f.status.tilt_tenths == TILT_START_DEG_TENTHS);
+    printf("4) person leaves: LOST, then SCAN continues on the scan level\n");
+    const Visible leave[] = {{55000U, 75000U, 0}};
+    Run(leave, 1, 140000U, &t);
+    CHECK(t.tracked[0] && f.status.state == SYSTEM_SCAN && !t.tilt_jump);
+    CHECK(f.status.tilt_tenths == levels[f.scan_level] || f.level_change_pending || f.resume_pending);
 
-    /* Person visible only at the DOWN point. */
-    Run(2, 40000U, &state, &off_level, &lo, &hi);
-    CHECK(state == SYSTEM_TRACK && f.status.tilt_tenths == TILT_PROBE_DOWN_TENTHS);
-
-    printf("TILT probe tests: %s (%d failures)\n", failures ? "FAILED" : "passed", failures);
+    printf("TILT tests: %s (%d failures)\n", failures ? "FAILED" : "passed", failures);
     return failures ? 1 : 0;
 }
