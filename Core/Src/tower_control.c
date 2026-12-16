@@ -137,6 +137,7 @@ void TowerControl_Task(void *argument)
             .lidar = {.received_ms = lidar.received_ms, .measurement_ms = lidar.measurement_ms,
                 .has_sample = lidar.has_sample, .valid = lidar.measurement.valid,
                 .orientation_valid = lidar.orientation_valid, .angle_tenths = lidar.pan_angle_tenths,
+                .tilt_tenths = lidar.tilt_angle_tenths,
                 .distance_cm = lidar.measurement.distance_cm},
             .radar = {.received_ms = radar.received_ms, .has_sample = radar.has_sample,
                 .present = radar.measurement.target_detected != 0U,
@@ -162,7 +163,12 @@ void TowerControl_Task(void *argument)
                 !controller.scan.paused;
             pulse = exact_scan ? controller.scan.pulse_us :
                 PanServo_AngleTenthsToPulse(controller.status.pan_tenths);
-            if (!PanServo_WritePulseUs(timer, pulse)) {
+            bool pwm_ok = PanServo_WritePulseUs(timer, pulse);
+#if TILT_ENABLE
+            pwm_ok = pwm_ok && TiltServo_WritePulseUs(timer,
+                TiltServo_AngleTenthsToPulse(controller.status.tilt_tenths));
+#endif
+            if (!pwm_ok) {
                 /* Latch until reset; never advance the FSM against disabled PWM,
                  * never disable sensor/telemetry tasks through Error_Handler. */
                 actuator_fault = true; pwm_errors++;

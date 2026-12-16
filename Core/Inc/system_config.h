@@ -17,7 +17,38 @@
 #define TILT_PWM_MIN_US 1000U
 #define TILT_PWM_CENTER_US 1500U
 #define TILT_PWM_MAX_US 2000U
-#define TILT_START_DEG_TENTHS 800U
+/* TILT rows of the background map. The TILT range is 0..45 degrees with
+ * 22.5 degrees in the middle. Rows are 2 degrees apart (the LiDAR beam is
+ * about 2 degrees wide): 0.5, 2.5, ... 44.5 degrees, so the middle 22.5 is a
+ * row of its own. The map is a TILT_ROW_COUNT x BACKGROUND_BINS matrix,
+ * stored as 2 bytes per cell. Angles are the servo's nominal TILT angles
+ * (TiltServo_AngleTenthsToPulse); move TILT_PWM_MIN_US to shift 0 degrees. */
+#if TILT_ENABLE
+#define TILT_ROW_COUNT 23U
+#define TILT_ROW_FIRST_TENTHS 5U
+#define TILT_ROW_STEP_TENTHS 20U
+#define TILT_PATROL_ROW 11U /* 22.5 degrees */
+#else
+#define TILT_ROW_COUNT 1U
+#define TILT_ROW_FIRST_TENTHS 800U
+#define TILT_ROW_STEP_TENTHS 0U
+#define TILT_PATROL_ROW 0U
+#endif
+#define TILT_START_DEG_TENTHS TILT_ROW_FIRST_TENTHS
+#define TILT_MAX_SPEED_TENTHS_S 600U
+/* LOCALIZE: rows checked above and below the target's row on its bearing,
+ * and the time spent at each of them. */
+#define TILT_LOCALIZE_ROWS 3U
+#define TILT_PROBE_DWELL_MS 600U
+/* Radar search: confirmed radar motion while patrolling the middle row sends
+ * the scan through the other rows (nearest first, one PAN leg each). There a
+ * LiDAR change counts only within this distance of the radar range. The
+ * search ends RADAR_SEARCH_HOLD_MS after the last radar motion. */
+#define RADAR_SEARCH_RANGE_CM 100U
+#define RADAR_SEARCH_HOLD_MS 5000U
+/* Mapping a row is repeated (at most this many times) if the radar saw
+ * motion during its leg. */
+#define TILT_MAP_MAX_RETRIES 2U
 #define SERVO_SETTLE_MS 200U
 #define PAN_MAX_SPEED_TENTHS_S 600U
 #define SEARCH_SPEED_TENTHS_S 360U /* 36 deg/s */

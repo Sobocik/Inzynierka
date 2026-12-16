@@ -57,6 +57,16 @@ void BackgroundMap_Exclude(BackgroundMap_t *map, uint16_t angle_tenths, uint32_t
  * Missing, inconsistent or excluded evidence stays unconfirmed.
  */
 void BackgroundMap_Freeze(BackgroundMap_t *map);
+/* Single-leg variant used for TILT rows: a bin is confirmed by one
+ * consistent leg (confidence 1) and open if that leg saw only empty frames. */
+void BackgroundMap_FreezeSingle(BackgroundMap_t *map);
+/* Compact storage of a frozen map: 2 bytes per PAN bin.
+ * 0 = unknown, BACKGROUND_CELL_OPEN = open space, otherwise distance in cm. */
+#define BACKGROUND_CELL_OPEN 0xFFFFU
+void BackgroundMap_Pack(const BackgroundMap_t *map, uint16_t cells[BACKGROUND_BINS]);
+/* Rebuilds a frozen map from packed cells; Get/IsChange/IsOpen behave as on
+ * the map that was packed. */
+void BackgroundMap_Unpack(BackgroundMap_t *map, const uint16_t cells[BACKGROUND_BINS]);
 bool BackgroundMap_Get(const BackgroundMap_t *map, uint16_t angle_tenths,
                         BackgroundPoint *point);
 /* True for a frozen bin confirmed as empty space (no return in both legs). */

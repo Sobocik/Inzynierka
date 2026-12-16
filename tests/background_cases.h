@@ -14,6 +14,7 @@ static SystemInputs BackgroundAssociatedFrame(const MotionHistory *history,
     input.lidar.orientation_valid = MotionHistory_Get(history,
         input.lidar.measurement_ms - SERVO_LAG_MS - CONTROL_PERIOD_MS, &pan, &tilt);
     input.lidar.angle_tenths = pan;
+    input.lidar.tilt_tenths = tilt;
     input.radar.orientation_valid = input.lidar.orientation_valid;
     input.radar.angle_tenths = pan;
     return input;

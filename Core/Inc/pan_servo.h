@@ -25,7 +25,8 @@ bool PanServo_WritePulseUs(TIM_HandleTypeDef *timer, uint16_t pulse_us);
 
 /* Starts PAN and, if TILT_ENABLE, TILT (TIM4 CH2 / PB7).
  * Initial pulses are preloaded before either channel is enabled.
- * TILT stays at the configured fixed position; only the owner task may change it.
+ * TILT starts at TILT_START_DEG_TENTHS; only the owner task may change it
+ * (TILT rows of the background map, see system_config.h).
  */
 bool PanTilt_Start(TIM_HandleTypeDef *timer);
 /* Best-effort output shutdown after an actuator fault, owned by TowerTask. */

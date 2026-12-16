@@ -23,7 +23,7 @@ static SystemInputs Frame(uint32_t now, uint16_t angle, uint16_t lidar_cm,
     SystemInputs input = {
         .lidar = {.received_ms = now, .measurement_ms = now,
             .distance_cm = lidar_cm, .angle_tenths = angle,
-            .has_sample = true, .valid = true, .orientation_valid = true},
+            .tilt_tenths = TILT_START_DEG_TENTHS, .has_sample = true, .valid = true, .orientation_valid = true},
         .radar = {.received_ms = now, .distance_cm = radar_cm, .speed_cms = radar_speed,
             .has_sample = true, .present = true, .distance_valid = true, .speed_valid = true},
     };
@@ -572,7 +572,7 @@ static SystemInputs AssociatedFrame(const MotionHistory *history, uint32_t now,
     input.lidar.measurement_ms = now - LIDAR_TRANSPORT_DELAY_MS;
     input.lidar.orientation_valid = MotionHistory_Get(history,
         input.lidar.measurement_ms - SERVO_LAG_MS - CONTROL_PERIOD_MS,
-        &input.lidar.angle_tenths, &tilt);
+        &input.lidar.angle_tenths, &input.lidar.tilt_tenths);
     input.radar.orientation_valid = MotionHistory_Get(history,
         now - RADAR_TRANSPORT_DELAY_MS - SERVO_LAG_MS - CONTROL_PERIOD_MS,
         &input.radar.angle_tenths, &tilt);
