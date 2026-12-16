@@ -17,7 +17,7 @@ typedef enum {
 typedef enum { MAP_POSITIONING, MAP_FIRST_SWEEP, MAP_SECOND_SWEEP, MAP_FROZEN } MapPhase;
 typedef struct {
     uint32_t received_ms, measurement_ms;
-    uint16_t distance_cm, angle_tenths;
+    uint16_t distance_cm, angle_tenths, tilt_tenths;
     bool has_sample, valid, orientation_valid;
 } SystemLidar;
 typedef struct {
@@ -72,6 +72,11 @@ typedef struct {
     bool remap_requested, suppression_active;
     bool localize_symmetric, localize_opposite_phase, localize_had_target;
     bool localize_alternating, localize_alternate_phase;
+    /* TILT probe points (up/down) checked at the origin bearing in LOCALIZE. */
+    uint8_t tilt_probe_index; /* 0 = PAN search, 1.. = TILT probe point */
+    uint16_t tilt_goal_tenths, tilt_reference_cm;
+    uint32_t tilt_slew_fraction, tilt_arrived_ms;
+    bool tilt_arrived;
 } SystemFsm;
 void SystemFsm_Init(SystemFsm *fsm, uint32_t now_ms);
 void SystemFsm_Update(SystemFsm *fsm, const SystemInputs *inputs, uint32_t now_ms);

@@ -18,6 +18,21 @@
 #define TILT_PWM_CENTER_US 1500U
 #define TILT_PWM_MAX_US 2000U
 #define TILT_START_DEG_TENTHS 800U
+/* TILT probe points used by LOCALIZE after the PAN search fails. Together they
+ * span the 45 degree vertical design range (45..90 degrees nominal); the scan
+ * level TILT_START_DEG_TENTHS lies between them. Which end is physically "up"
+ * depends on how the servo is mounted. Set TILT_PROBE_ENABLE to 0 to restore
+ * the PAN-only search. */
+#ifndef TILT_PROBE_ENABLE
+#define TILT_PROBE_ENABLE TILT_ENABLE
+#endif
+#define TILT_PROBE_UP_TENTHS 900U
+#define TILT_PROBE_DOWN_TENTHS 450U
+#define TILT_MAX_SPEED_TENTHS_S 600U
+#define TILT_PROBE_DWELL_MS 600U
+/* Off the scan level there is no background map: a return counts as the
+ * target only if it is close to the target's last known distance. */
+#define TILT_PROBE_COHERENCE_CM 50U
 #define SERVO_SETTLE_MS 200U
 #define PAN_MAX_SPEED_TENTHS_S 600U
 #define SEARCH_SPEED_TENTHS_S 360U /* 36 deg/s */
