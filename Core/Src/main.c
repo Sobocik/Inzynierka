@@ -96,7 +96,10 @@ int main(void)
   MX_USART1_UART_Init();
   MX_USART2_UART_Init();
   /* USER CODE BEGIN 2 */
-
+  /* Test lasera: PC7 (LASER) w stanie wysokim na stałe, laser świeci ciągle.
+   * Jeśli moduł sterujący jest aktywny stanem niskim (laser gaśnie zamiast
+   * świecić), zmień GPIO_PIN_SET na GPIO_PIN_RESET. */
+  HAL_GPIO_WritePin(LASER_GPIO_Port, LASER_Pin, GPIO_PIN_SET);
   /* USER CODE END 2 */
 
   /* Init scheduler */
